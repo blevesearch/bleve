@@ -100,6 +100,11 @@ func TestPerSegmentSearcherIsRefusedWhenItCannotServe(t *testing.T) {
 			q.SetFuzziness(1)
 			return q
 		}(), reader, opts},
+		"a disjunction with scores broken down": {func() query.Query {
+			d := query.NewDisjunctionQuery(terms("common", "even"))
+			d.RetrieveScoreBreakdown(true)
+			return d
+		}(), reader, opts},
 	}
 	for name, c := range refused {
 		if err := build(c.q, c.r, c.o); !errors.Is(err, search.ErrPerSegmentUnsupported) {
@@ -302,7 +307,9 @@ func TestPerSegmentSearcherBuildsThatFailCloseTheirClauses(t *testing.T) {
 	for name, q := range map[string]query.Query{
 		// the clause that is refused comes last, after the others were built
 		"an and with a fuzzy match last": query.NewConjunctionQuery([]query.Query{termQueryOn("body", "common"), termQueryOn("body", "even"), fuzzy()}),
+		"an or with a fuzzy match last":  query.NewDisjunctionQuery([]query.Query{termQueryOn("body", "common"), fuzzy()}),
 		// too many clauses: all of them built, then the disjunction fails
+		"an or of too many clauses": query.NewDisjunctionQuery(terms("common", "even", "five")),
 	} {
 		before1, before2 := termSearchers()
 		ps, err := q.(query.PerSegmentQuery).PerSegmentSearcher(context.Background(), reader, NewIndexMapping(), search.SearcherOptions{})

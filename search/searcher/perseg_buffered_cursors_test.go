@@ -44,10 +44,12 @@ func TestPerSegmentBufferedCursorsMoveLikeTheClassicOnes(t *testing.T) {
 		for _, model := range []string{index.DefaultScoringModel, index.BM25Scoring} {
 			for _, scored := range []bool{true, false} {
 				for _, terms := range sets {
-					for seed := int64(1); seed <= 6; seed++ {
-						what := fmt.Sprintf("deleteEvery=%d %s scored=%v %v seed=%d",
-							deleteEvery, model, scored, terms, seed)
-						checkBufferedCursor(t, what, fx, terms, model, scored, seed)
+					for _, union := range []bool{true, false} {
+						for seed := int64(1); seed <= 6; seed++ {
+							what := fmt.Sprintf("deleteEvery=%d %s scored=%v union=%v %v seed=%d",
+								deleteEvery, model, scored, union, terms, seed)
+							checkBufferedCursor(t, what, fx, terms, model, scored, union, seed)
+						}
 					}
 				}
 			}
@@ -56,7 +58,7 @@ func TestPerSegmentBufferedCursorsMoveLikeTheClassicOnes(t *testing.T) {
 }
 
 func checkBufferedCursor(t *testing.T, what string, fx *perSegFixture, terms []string, model string,
-	scored bool, seed int64) {
+	scored, union bool, seed int64) {
 	t.Helper()
 	build := func() (ts []*PerSegmentTermSearcher) {
 		for _, term := range terms {
@@ -67,16 +69,29 @@ func checkBufferedCursor(t *testing.T, what string, fx *perSegFixture, terms []s
 	for seg := 0; seg < len(fx.snapshot.Segments()); seg++ {
 		tsA, tsB := build(), build()
 		var buffered, classic docCursor
-		curs := buildTermCursors(tsA, seg, scored, true)
-		if curs == nil {
-			continue
+		if union {
+			curs := buildTermCursors(tsA, seg, scored, false)
+			if len(curs) == 0 {
+				continue
+			}
+			buffered = newBufferedUnionCursor(curs, len(terms), scored)
+			var cs []docCursor
+			for _, c := range buildTermCursors(tsB, seg, scored, false) {
+				cs = append(cs, c)
+			}
+			classic = newUnionCursor(cs, len(terms), 1)
+		} else {
+			curs := buildTermCursors(tsA, seg, scored, true)
+			if curs == nil {
+				continue
+			}
+			buffered = newBufferedIntersectionCursor(curs, scored)
+			var cs []docCursor
+			for _, c := range buildTermCursors(tsB, seg, scored, true) {
+				cs = append(cs, c)
+			}
+			classic = newIntersectionCursor(cs)
 		}
-		buffered = newBufferedIntersectionCursor(curs, scored)
-		var cs []docCursor
-		for _, c := range buildTermCursors(tsB, seg, scored, true) {
-			cs = append(cs, c)
-		}
-		classic = newIntersectionCursor(cs)
 
 		rnd := rand.New(rand.NewSource(seed))
 		// half of the cursors are given up on after a while
@@ -139,4 +154,60 @@ func checkBufferedCursor(t *testing.T, what string, fx *perSegFixture, terms []s
 		releaseCursor(buffered)
 		releaseCursor(classic)
 	}
+}
+
+// A union that is released goes back to its pool as the pool expects it, all zeros,
+// wherever it was left: at the start, in the middle of a window, after a seek, after
+// it fell back to the unionCursor and came back, or done.
+func TestPerSegmentBufferedUnionReleaseLeavesTheScratchClean(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1)) // a pool hands back what was put in it on the same P
+	fx := newPerSegFixture(t, perSegFixtureOpts{segments: 1, docsPerSeg: 9000, seed: 51, outlierOneIn: 150})
+	terms := []string{"alpha", "bravo", "charlie"}
+
+	clean := func(what string) {
+		t.Helper()
+		s := bufUnionScratchPool.Get().(*bufUnionScratch)
+		defer bufUnionScratchPool.Put(s)
+		for i := range s.scores {
+			if s.scores[i] != 0 || s.counts[i] != 0 {
+				t.Fatalf("%s: slot %d is %v/%d", what, i, s.scores[i], s.counts[i])
+			}
+		}
+		for w, word := range s.words {
+			if word != 0 {
+				t.Fatalf("%s: word %d is %x", what, w, word)
+			}
+		}
+	}
+	newUnion := func() *bufferedUnionCursor {
+		var ts []*PerSegmentTermSearcher
+		for _, term := range terms {
+			ts = append(ts, fx.termSearcher(term, true, index.BM25Scoring))
+		}
+		return newBufferedUnionCursor(buildTermCursors(ts, 0, true, false), len(terms), true)
+	}
+
+	for _, advances := range []int{0, 1, 7, 64, 300, 2000, 100000} {
+		u := newUnion()
+		for i := 0; i < advances && u.Doc() != noMoreDocs; i++ {
+			u.Advance()
+		}
+		u.release()
+		clean(fmt.Sprintf("after %d advances", advances))
+	}
+	for _, jump := range []uint32{3, 100, 1000, 5000, 20000} {
+		u := newUnion()
+		u.Advance()
+		u.Seek(u.Doc() + jump)
+		u.release()
+		clean(fmt.Sprintf("after a seek of %d", jump))
+	}
+	// fell back and came back
+	u := newUnion()
+	u.Seek(u.Doc() + 6000)
+	for i := 0; i < 3*fallbackAdvances; i++ {
+		u.Advance()
+	}
+	u.release()
+	clean("after falling back and coming back")
 }

@@ -292,6 +292,10 @@ func TestPerSegmentSortedSearchMatchesRegularSearch(t *testing.T) {
 	}
 	queries := map[string]func() query.Query{
 		"term": func() query.Query { return termQueryOn("body", "common") },
+		"or": func() query.Query {
+			return query.NewDisjunctionQuery([]query.Query{
+				termQueryOn("body", "even"), termQueryOn("body", "five"), termQueryOn("body", "mid")})
+		},
 		"and": func() query.Query {
 			return query.NewConjunctionQuery([]query.Query{termQueryOn("body", "common"), termQueryOn("body", "even")})
 		},
@@ -345,7 +349,7 @@ func TestPerSegmentSortedSearchExplains(t *testing.T) {
 	idx, cleanup := perSegmentSortTestIndex(t, index.BM25Scoring)
 	defer cleanup()
 	mkReq := func() *SearchRequest {
-		q := query.NewConjunctionQuery([]query.Query{termQueryOn("body", "even"), termQueryOn("body", "five")})
+		q := query.NewDisjunctionQuery([]query.Query{termQueryOn("body", "even"), termQueryOn("body", "five")})
 		r := NewSearchRequestOptions(q, 15, 2, true)
 		r.SortByCustom(search.SortOrder{sortField("s"), sortField("n", asNumber, desc)})
 		return r

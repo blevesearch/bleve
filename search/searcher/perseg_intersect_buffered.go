@@ -302,7 +302,3 @@ var (
 	_ docCursor = (*bufferedIntersectionCursor)(nil)
 	_ releaser  = (*bufferedIntersectionCursor)(nil)
 )
-
-// fallbackAdvances is how many Advance calls in a row the intersectionCursor that a
-// far Seek sent the cursors to has before the windows take over again.
-const fallbackAdvances = 32

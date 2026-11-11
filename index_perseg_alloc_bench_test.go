@@ -153,6 +153,9 @@ func BenchmarkSearchAllocs(b *testing.B) {
 //	    -benchtime 20s -cpuprofile cpu.out
 func BenchmarkSearchCPU(b *testing.B) {
 	shape := os.Getenv("PERSEG_SHAPE")
+	// PERSEG_DISJ=wand|maxscore picks the algorithm of ORs, for comparisons
+	restoreAlgo := searcher.SetPerSegmentDisjunctionAlgo(os.Getenv("PERSEG_DISJ"))
+	defer restoreAlgo()
 	// PERSEG_CONJ_MINCAND=n sets how many candidates a window of an AND needs to
 	// be done on bitmaps (a huge number turns that off)
 	restoreConj := searcher.SetPerSegmentConjunctionBitmapMinCandidates(envInt("PERSEG_CONJ_MINCAND", 16))

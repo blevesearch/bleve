@@ -16,19 +16,23 @@ package searcher
 
 import "sync"
 
-// The algorithms that work on windows of docs -- the AND on bitmaps, and the
-// intersections that visit every match -- put the postings of a
+// The algorithms that work on windows of docs -- MAXSCORE, the AND on bitmaps, and
+// the unions and intersections that visit every match -- put the postings of a
 // window in dense arrays by doc: the bits of a bitmap say which docs have one, and
 // slots hold their scores. The arrays are big (a lane of scores is 16KB) and the
 // same for every search, so they are pooled.
 //
-// There are two kinds of scratch, each with a pool of its own, because what a
+// There are four kinds of scratch, each with a pool of its own, because what a
 // holder has to leave behind for the next one differs. A pool must never be shared
 // between kinds, or one that leaves less than another expects poisons it:
 //
 //	kind                    what it holds                                 given back
+//	msScratch               MAXSCORE: a lane of scores per term, the      lanes ALL ZERO, bitmaps and counts
+//	                        bitmap and counts of a batch                  zero; never after an error
 //	conjScratch             the AND on bitmaps: a lane per term, two      any state (a lane is only read where
 //	                        bitmaps                                       this window has just written it)
+//	bufUnionScratch         bufferedUnionCursor: scores, counts, bitmap   all zero, which it is once the cursor
+//	                                                                       has gone through every match
 //	bufIntersectScratch     bufferedIntersectionCursor                    any state (cleaned where it is used)
 //
 // A scratch that was in use when its holder was cut short -- by an error, a
@@ -58,6 +62,27 @@ func (l *laneSet) lane(idx int) []float32 {
 	return l.lanes[idx]
 }
 
+// msScratch is the working memory of maxScoreSegment.
+type msScratch struct {
+	laneSet
+	words [windowWords]uint64
+	count [windowDocs]uint8
+	surv  []msSurvivor
+	// the offsets, in the batch, of the docs that have a strong term: all that
+	// the lanes have anything at
+	cands []uint16
+	// per segment
+	all     []*msTerm
+	live    []*msTerm
+	weakPre []float32
+	dirty   []bool
+	terms   []msTerm
+}
+
+var msScratchPool = sync.Pool{New: func() any {
+	return &msScratch{surv: make([]msSurvivor, 0, 256)}
+}}
+
 // conjScratch is the working memory of the windows of an AND that are done on
 // bitmaps.
 type conjScratch struct {
@@ -67,6 +92,16 @@ type conjScratch struct {
 }
 
 var conjScratchPool = sync.Pool{New: func() any { return new(conjScratch) }}
+
+// bufUnionScratch is the working memory of a bufferedUnionCursor: the scores and
+// the number of terms by doc of the window, and the bitmap.
+type bufUnionScratch struct {
+	scores [windowDocs]float32
+	counts [windowDocs]uint8
+	words  [windowWords]uint64
+}
+
+var bufUnionScratchPool = sync.Pool{New: func() any { return new(bufUnionScratch) }}
 
 // bufIntersectScratch is the working memory of a bufferedIntersectionCursor.
 type bufIntersectScratch struct {

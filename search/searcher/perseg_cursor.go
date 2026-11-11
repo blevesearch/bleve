@@ -63,6 +63,123 @@ func releaseCursor(c docCursor) {
 	}
 }
 
+// unionCursor is the matches of a disjunction: the docs that at least min of
+// its cursors are on. The score of a doc is the sum of the scores of the
+// cursors on it, times coord: the share of the n clauses of the query that
+// match -- n being the clauses of the query, also those that have no match in
+// this segment, and so no cursor.
+//
+// Cursors are kept in the order of the query, and scores are summed in that
+// order, so the score of a doc doesn't depend on how the work was done.
+type unionCursor struct {
+	cursors []docCursor
+	n       int
+	min     int
+
+	doc     uint32
+	matches int
+}
+
+func newUnionCursor(cursors []docCursor, n, min int) *unionCursor {
+	u := &unionCursor{cursors: cursors, n: n, min: max(min, 1)}
+	u.settle()
+	return u
+}
+
+// settle goes to the first doc, from where the cursors are, that enough of them
+// are on.
+func (u *unionCursor) settle() {
+	for {
+		lowest := noMoreDocs
+		for _, c := range u.cursors {
+			if d := c.Doc(); d < lowest {
+				lowest = d
+			}
+		}
+		if lowest == noMoreDocs {
+			u.doc, u.matches = noMoreDocs, 0
+			return
+		}
+		matches := 0
+		for _, c := range u.cursors {
+			if c.Doc() == lowest {
+				matches++
+			}
+		}
+		if matches >= u.min {
+			u.doc, u.matches = lowest, matches
+			return
+		}
+		for _, c := range u.cursors {
+			if c.Doc() == lowest {
+				c.Advance()
+			}
+		}
+	}
+}
+
+func (u *unionCursor) Doc() uint32 { return u.doc }
+
+func (u *unionCursor) Advance() uint32 {
+	if u.doc == noMoreDocs {
+		return noMoreDocs
+	}
+	for _, c := range u.cursors {
+		if c.Doc() == u.doc {
+			c.Advance()
+		}
+	}
+	u.settle()
+	return u.doc
+}
+
+func (u *unionCursor) Seek(target uint32) uint32 {
+	if u.doc == noMoreDocs || target <= u.doc {
+		return u.doc
+	}
+	for _, c := range u.cursors {
+		c.Seek(target)
+	}
+	u.settle()
+	return u.doc
+}
+
+func (u *unionCursor) Score() float32 {
+	var sum float32
+	for _, c := range u.cursors {
+		if c.Doc() == u.doc {
+			sum += c.Score()
+		}
+	}
+	return disjunctionScore(sum, u.matches, float32(u.n))
+}
+
+// release implements releaser: the clauses' cursors may hold memory.
+func (u *unionCursor) release() {
+	for _, c := range u.cursors {
+		releaseCursor(c)
+	}
+}
+
+func (u *unionCursor) Cost() uint64 {
+	var cost uint64
+	for _, c := range u.cursors {
+		cost += c.Cost()
+	}
+	return cost
+}
+
+func (u *unionCursor) Offset() uint64 { return u.cursors[0].Offset() }
+
+func (u *unionCursor) Err() error {
+	for _, c := range u.cursors {
+		if err := c.Err(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // intersectionCursor is the matches of a conjunction: the docs that all of its
 // cursors are on, scored by the sum of their scores, in the order of the
 // query. The cursors are walked cheapest first, leapfrogging.

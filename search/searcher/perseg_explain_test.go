@@ -39,6 +39,17 @@ func TestPerSegmentExplanationsAgreeWithTheSearch(t *testing.T) {
 			{"and", func() perSegChild {
 				return fx.conjunction([]search.PerSegmentSearcher{term("bravo"), term("charlie")}, opts)
 			}},
+			{"or", func() perSegChild {
+				return fx.disjunction([]search.PerSegmentSearcher{term("delta"), term("echo"), term("charlie")}, 1, opts)
+			}},
+			{"or min 2", func() perSegChild {
+				return fx.disjunction([]search.PerSegmentSearcher{term("bravo"), term("charlie"), term("delta")}, 2, opts)
+			}},
+			{"nested", func() perSegChild {
+				inner := fx.conjunction([]search.PerSegmentSearcher{term("charlie"), term("delta")}, opts)
+				mid := fx.disjunction([]search.PerSegmentSearcher{term("echo"), inner}, 1, opts)
+				return fx.conjunction([]search.PerSegmentSearcher{term("bravo"), mid}, opts)
+			}},
 		}
 		for _, sh := range shapes {
 			t.Run(sh.name+"/"+model, func(t *testing.T) {

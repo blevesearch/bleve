@@ -29,6 +29,9 @@ import (
 func facetTestQueries() map[string]func() query.Query {
 	return map[string]func() query.Query{
 		"term": func() query.Query { return termQueryOn("body", "common") },
+		"or": func() query.Query {
+			return query.NewDisjunctionQuery([]query.Query{termQueryOn("body", "even"), termQueryOn("body", "mid")})
+		},
 	}
 }
 
@@ -215,7 +218,7 @@ func TestPerSegmentSearchBeforeWalksLikeTheRegularSearch(t *testing.T) {
 		idx, cleanup := perSegmentSortTestIndex(t, model)
 		defer cleanup()
 		for sname, mkSort := range paginationSorts() {
-			qname, mkQuery := "term", facetTestQueries()["term"]
+			qname, mkQuery := "or", facetTestQueries()["or"]
 			// the last page is the one before the end: search before values past all
 			var before []string
 			first := NewSearchRequestOptions(mkQuery(), 5000, 0, false)
@@ -339,7 +342,7 @@ func TestPerSegmentSearchAfterAndBeforeByScoreWalkWithoutGaps(t *testing.T) {
 	so := func() search.SortOrder {
 		return search.SortOrder{&search.SortScore{Desc: true}, &search.SortDocID{}}
 	}
-	q := facetTestQueries()["term"]
+	q := facetTestQueries()["or"]
 	run := func(mod func(r *SearchRequest), size int) []*search.DocumentMatch {
 		before := perSegmentSearches.Load()
 		r := NewSearchRequestOptions(q(), size, 0, false)

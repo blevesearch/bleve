@@ -43,6 +43,7 @@ var (
 	_ PerSegmentQuery = (*BoolFieldQuery)(nil)
 	_ PerSegmentQuery = (*MatchQuery)(nil)
 	_ PerSegmentQuery = (*ConjunctionQuery)(nil)
+	_ PerSegmentQuery = (*DisjunctionQuery)(nil)
 	_ PerSegmentQuery = (*QueryStringQuery)(nil)
 )
 
@@ -124,12 +125,10 @@ func (q *MatchQuery) PerSegmentSearcher(ctx context.Context, i index.IndexReader
 
 	switch q.Operator {
 	case MatchQueryOperatorOr:
-		// a disjunction of one term is the term, but for the wrappers an
-		// explanation shows; the other disjunctions are not served yet
-		if len(tqs) == 1 && !options.Explain {
-			return perSegmentSearcherOf(ctx, tqs[0], i, m, options)
-		}
-		return nil, search.ErrPerSegmentUnsupported
+		shouldQuery := NewDisjunctionQuery(tqs)
+		shouldQuery.SetMin(1)
+		shouldQuery.SetBoost(q.BoostVal.Value())
+		return shouldQuery.PerSegmentSearcher(ctx, i, m, options)
 
 	case MatchQueryOperatorAnd:
 		mustQuery := NewConjunctionQuery(tqs)
@@ -166,6 +165,38 @@ func (q *ConjunctionQuery) PerSegmentSearcher(ctx context.Context, i index.Index
 		return searcher.NewPerSegmentMatchNoneSearcher(), nil
 	}
 	rv, err := searcher.NewPerSegmentConjunctionSearcher(ss, options)
+	if err != nil {
+		closePerSegmentSearchers(ss)
+		return nil, err
+	}
+	return rv, nil
+}
+
+// PerSegmentSearcher implements PerSegmentQuery. A disjunction that breaks the
+// scores down by clause is for KNN, which the per segment path is not made for.
+func (q *DisjunctionQuery) PerSegmentSearcher(ctx context.Context, i index.IndexReader, m mapping.IndexMapping,
+	options search.SearcherOptions) (search.PerSegmentSearcher, error) {
+	if q.retrieveScoreBreakdown {
+		return nil, search.ErrPerSegmentUnsupported
+	}
+	ss := make([]search.PerSegmentSearcher, 0, len(q.Disjuncts))
+	for _, disjunct := range q.Disjuncts {
+		sr, err := perSegmentSearcherOf(ctx, disjunct, i, m, options)
+		if err != nil {
+			closePerSegmentSearchers(ss)
+			return nil, err
+		}
+		if _, ok := sr.(*searcher.PerSegmentMatchNoneSearcher); ok && q.queryStringMode {
+			// in query string mode, skip match none
+			continue
+		}
+		ss = append(ss, sr)
+	}
+
+	if len(ss) < 1 {
+		return searcher.NewPerSegmentMatchNoneSearcher(), nil
+	}
+	rv, err := searcher.NewPerSegmentDisjunctionSearcher(ss, q.Min, options)
 	if err != nil {
 		closePerSegmentSearchers(ss)
 		return nil, err

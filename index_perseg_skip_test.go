@@ -169,6 +169,106 @@ func BenchmarkTermBlockSkipping(b *testing.B) {
 	}
 }
 
+// A plain OR of terms that is read match by match (the generic loop, which is what
+// the collection of a sort other than by score is made of) finds every match, with
+// the score the regular path gives it, and counts them all: it is the best k of the
+// regular path's ranking of every match, and the total is exact.
+func TestPerSegmentOrGenericLoopFindsEveryMatch(t *testing.T) {
+	vocab := []string{"hot", "common"}
+	for _, w := range []int{0, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233, 377, 610, 997} {
+		vocab = append(vocab, "w"+strconv.Itoa(w))
+	}
+	for _, model := range []string{index.DefaultScoringModel, index.BM25Scoring} {
+		for _, deletions := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/deletions=%v", model, deletions), func(t *testing.T) {
+				idx, cleanup := skipTestIndex(t, model, deletions)
+				defer cleanup()
+				adv, err := idx.Advanced()
+				if err != nil {
+					t.Fatal(err)
+				}
+				reader, err := adv.Reader()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = reader.Close() }()
+				// the model the index scores with, which the searchers ask for
+				ctx := context.WithValue(context.Background(), search.GetScoringModelCallbackKey,
+					search.GetScoringModelCallbackFn(func() string { return model }))
+
+				rnd := rand.New(rand.NewSource(21))
+				for qi := 0; qi < 25; qi++ {
+					terms := map[string]bool{}
+					for want := 2 + rnd.Intn(9); len(terms) < want; {
+						terms[vocab[rnd.Intn(len(vocab))]] = true
+					}
+					names := make([]string, 0, len(terms))
+					qs := make([]query.Query, 0, len(terms))
+					for name := range terms {
+						names = append(names, name)
+						qs = append(qs, termQueryOn("body", name))
+					}
+					mk := func() query.Query { return query.NewDisjunctionQuery(qs) }
+
+					perSegmentSearchEnabled.Store(false)
+					truth, err := idx.Search(NewSearchRequestOptions(mk(), 27000, 0, false))
+					perSegmentSearchEnabled.Store(true)
+					if err != nil {
+						t.Fatal(err)
+					}
+
+					for _, scored := range []bool{true, false} {
+						opts := search.SearcherOptions{}
+						if !scored {
+							opts.Score = ScoreNone
+						}
+						for _, k := range []int{1, 10, 100, 27000} {
+							what := fmt.Sprintf("%s deletions=%v %v scored=%v k=%d", model, deletions, names, scored, k)
+							ps, err := mk().(query.PerSegmentQuery).PerSegmentSearcher(ctx, reader, NewIndexMapping(), opts)
+							if err != nil {
+								t.Fatalf("%s: %v", what, err)
+							}
+							c := collector.NewPerSegmentTopNCollector(k, 0)
+							// the generic loop: NextMatch until there are no more
+							if err := collectPerSegment(ctx, c, genericOnly{ps}, reader); err != nil {
+								t.Fatalf("%s: %v", what, err)
+							}
+							_ = ps.Close()
+
+							if c.Total() != truth.Total || c.EarlyStopped() {
+								t.Fatalf("%s: total %d (early stopped: %v), want exactly %d", what,
+									c.Total(), c.EarlyStopped(), truth.Total)
+							}
+							got := c.Results()
+							if want := min(k, len(truth.Hits)); len(got) != want {
+								t.Fatalf("%s: %d hits, want %d", what, len(got), want)
+							}
+							if !scored {
+								continue // the hits are the first matches; their scores are 0
+							}
+							if !sameScore(c.MaxScore(), truth.MaxScore) {
+								t.Fatalf("%s: max score %v, want %v", what, c.MaxScore(), truth.MaxScore)
+							}
+							truthScore := map[string]float64{}
+							for _, h := range truth.Hits {
+								truthScore[h.ID] = h.Score
+							}
+							for i, h := range got {
+								if !sameScore(h.Score, truth.Hits[i].Score) {
+									t.Fatalf("%s: rank %d scores %v, want %v", what, i, h.Score, truth.Hits[i].Score)
+								}
+								if ts, ok := truthScore[h.ID]; !ok || !sameScore(h.Score, ts) {
+									t.Fatalf("%s: doc %s scores %v, it is %v (%v) in the truth", what, h.ID, h.Score, ts, ok)
+								}
+							}
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
 // An AND of terms that is read match by match (the generic loop, which is what
 // the collection of a sort other than by score is made of) finds every match, with
 // the score the regular path gives it, and counts them all: it is the best k of the
@@ -401,6 +501,63 @@ func TestPerSegmentConjunctionRetrievesTheBestDocs(t *testing.T) {
 					})
 				}
 			}
+		}
+	}
+}
+
+// Booleans and ORs and ANDs inside other composites have the cursors of their
+// clauses picked by how they will be used (read through, or sought: see
+// segCursorSeeked), and read a window of docs at a time when that pays. Whichever it
+// is, the hits are the regular path's, on segments of more than a window of docs, with
+// clauses that are dense and sparse, alike and not.
+func TestPerSegmentNestedAndBooleanOnBigSegments(t *testing.T) {
+	terms := func(names ...string) []query.Query {
+		rv := make([]query.Query, len(names))
+		for i, n := range names {
+			rv[i] = termQueryOn("body", n)
+		}
+		return rv
+	}
+	or := func(names ...string) query.Query { return query.NewDisjunctionQuery(terms(names...)) }
+	and := func(names ...string) query.Query { return query.NewConjunctionQuery(terms(names...)) }
+	queries := []struct {
+		name string
+		q    func() query.Query
+	}{
+		{"and of an or and a term", func() query.Query {
+			return query.NewConjunctionQuery([]query.Query{or("w0", "w1", "w5"), termQueryOn("body", "w2")})
+		}},
+		{"a rare term and an or", func() query.Query {
+			return query.NewConjunctionQuery([]query.Query{termQueryOn("body", "hot"), or("w0", "w1", "w5")})
+		}},
+		{"a very rare term and an or", func() query.Query {
+			return query.NewConjunctionQuery([]query.Query{termQueryOn("body", "w997"), or("w0", "w1", "common")})
+		}},
+		{"or of an and and a term", func() query.Query {
+			return query.NewDisjunctionQuery([]query.Query{and("w0", "w1"), termQueryOn("body", "w2")})
+		}},
+		{"or of two ands", func() query.Query {
+			return query.NewDisjunctionQuery([]query.Query{and("w0", "w1"), and("w2", "w3")})
+		}},
+		{"and of two ors", func() query.Query {
+			return query.NewConjunctionQuery([]query.Query{or("w0", "w3"), or("w1", "w2", "w4")})
+		}},
+	}
+	for _, model := range []string{index.DefaultScoringModel, index.BM25Scoring} {
+		for _, deletions := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/deletions=%v", model, deletions), func(t *testing.T) {
+				idx, cleanup := skipTestIndex(t, model, deletions)
+				defer cleanup()
+				for _, qc := range queries {
+					for _, sz := range []struct{ size, from int }{{1, 0}, {10, 0}, {10, 25}, {200, 0}, {0, 0}} {
+						what := fmt.Sprintf("%s %s deletions=%v %+v", qc.name, model, deletions, sz)
+						old, got := runBothPaths(t, idx, func() *SearchRequest {
+							return NewSearchRequestOptions(qc.q(), sz.size, sz.from, false)
+						}, what)
+						compareCompositeResults(t, what, old, got)
+					}
+				}
+			})
 		}
 	}
 }

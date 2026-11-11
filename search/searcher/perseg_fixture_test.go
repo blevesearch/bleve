@@ -192,3 +192,13 @@ func (f *perSegFixture) conjunction(clauses []search.PerSegmentSearcher,
 	}
 	return s
 }
+
+func (f *perSegFixture) disjunction(clauses []search.PerSegmentSearcher, min float64,
+	opts search.SearcherOptions) *PerSegmentDisjunctionSearcher {
+	f.t.Helper()
+	s, err := NewPerSegmentDisjunctionSearcher(clauses, min, opts)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return s
+}

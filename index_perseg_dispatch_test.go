@@ -17,10 +17,12 @@ package bleve
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/blevesearch/bleve/v2/search"
 	"github.com/blevesearch/bleve/v2/search/query"
+	"github.com/blevesearch/bleve/v2/search/searcher"
 	index "github.com/blevesearch/bleve_index_api"
 )
 
@@ -40,6 +42,9 @@ func TestPerSegmentClausesThatMatchNothing(t *testing.T) {
 		{"and with a match of nothing", func() query.Query {
 			return query.NewConjunctionQuery([]query.Query{termQueryOn("body", "common"), matchNothing()})
 		}, true, false},
+		{"or with a match of nothing", func() query.Query {
+			return query.NewDisjunctionQuery([]query.Query{termQueryOn("body", "common"), matchNothing(), termQueryOn("body", "even")})
+		}, true, false},
 		{"bool: should and a must that matches nothing", func() query.Query {
 			return booleanOf([]query.Query{matchNothing()}, terms("even"), nil, 0)
 		}, true, false},
@@ -51,6 +56,10 @@ func TestPerSegmentClausesThatMatchNothing(t *testing.T) {
 		}, true, false},
 		{"bool: must not that matches nothing", func() query.Query {
 			return booleanOf(terms("even"), terms("five"), []query.Query{matchNothing()}, 0)
+		}, true, false},
+		{"bool: nested, with all of them", func() query.Query {
+			return booleanOf([]query.Query{query.NewConjunctionQuery([]query.Query{matchNothing(), termQueryOn("body", "even")})},
+				[]query.Query{query.NewDisjunctionQuery([]query.Query{matchNothing()})}, terms("rare"), 0)
 		}, true, false},
 	}
 
@@ -76,6 +85,32 @@ func TestPerSegmentClausesThatMatchNothing(t *testing.T) {
 	}
 }
 
+// A disjunction with more clauses than the limit is an error, the same one on
+// both paths.
+func TestPerSegmentDisjunctionClauseLimit(t *testing.T) {
+	idx, cleanup := perSegmentTestIndex(t, index.DefaultScoringModel, nil)
+	defer cleanup()
+
+	orig := searcher.DisjunctionMaxClauseCount
+	searcher.DisjunctionMaxClauseCount = 2
+	defer func() { searcher.DisjunctionMaxClauseCount = orig }()
+
+	q := func() query.Query { return query.NewDisjunctionQuery(terms("common", "even", "five")) }
+	for _, enabled := range []bool{false, true} {
+		perSegmentSearchEnabled.Store(enabled)
+		_, err := idx.Search(NewSearchRequest(q()))
+		perSegmentSearchEnabled.Store(true)
+		if err == nil || !strings.Contains(err.Error(), "TooManyClauses") {
+			t.Fatalf("per segment path %v: expected a TooManyClauses error, got %v", enabled, err)
+		}
+	}
+	// and at the limit it is fine
+	searcher.DisjunctionMaxClauseCount = 3
+	if _, err := idx.Search(NewSearchRequest(q())); err != nil {
+		t.Fatalf("3 clauses at a limit of 3: %v", err)
+	}
+}
+
 // The per segment searcher is not a Searcher, and a query that has one builds it
 // itself, apart from the regular searcher: the two kinds can't be combined, as the
 // compiler would not have it.
@@ -94,7 +129,8 @@ func TestPerSegmentSearchersAreTheirOwnKind(t *testing.T) {
 	for name, q := range map[string]query.Query{
 		"term":        termQueryOn("body", "common"),
 		"conjunction": query.NewConjunctionQuery(terms("common", "even")),
-		"match":       query.NewMatchQuery("common"),
+		"disjunction": query.NewDisjunctionQuery(terms("common", "even")),
+		"match":       query.NewMatchQuery("common even"),
 	} {
 		if mq, ok := q.(*query.MatchQuery); ok {
 			mq.SetField("body")

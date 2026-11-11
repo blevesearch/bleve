@@ -107,6 +107,10 @@ func TestPerSegmentExplain(t *testing.T) {
 		m.SetOperator(op)
 		return m
 	}
+	minTwo := query.NewDisjunctionQuery(terms("w0", "w1", "w2", "hot"))
+	minTwo.SetMin(2)
+	boostedOr := query.NewDisjunctionQuery(terms("w0", "w1", "w2"))
+	boostedOr.SetBoost(2.5)
 	boostedAnd := query.NewConjunctionQuery(terms("w0", "w1"))
 	boostedAnd.SetBoost(3)
 	matchNothing := func() query.Query {
@@ -126,19 +130,41 @@ func TestPerSegmentExplain(t *testing.T) {
 		{"boosted term", func() query.Query { return boosted }},
 		{"and", func() query.Query { return query.NewConjunctionQuery(terms("w0", "w1")) }},
 		{"and of 3", func() query.Query { return query.NewConjunctionQuery(terms("w0", "w1", "common")) }},
+		{"or", func() query.Query { return query.NewDisjunctionQuery(terms("w0", "w1", "w2", "hot")) }},
+		{"or of 7", func() query.Query {
+			return query.NewDisjunctionQuery(terms("w0", "w1", "w2", "w3", "w4", "w5", "hot"))
+		}},
+		{"or with a minimum of two", func() query.Query { return minTwo }},
+		{"boosted or", func() query.Query { return boostedOr }},
 		{"boosted and", func() query.Query { return boostedAnd }},
+		{"or with a match of nothing", func() query.Query {
+			return query.NewDisjunctionQuery([]query.Query{matchNothing(), termQueryOn("body", "w0"), termQueryOn("body", "w1")})
+		}},
 		{"and with a match of nothing", func() query.Query {
 			return query.NewConjunctionQuery([]query.Query{matchNothing(), termQueryOn("body", "w0")})
 		}},
+		{"or of 12", func() query.Query {
+			return query.NewDisjunctionQuery(terms("w0", "w1", "w2", "w3", "w4", "w5", "w6", "w8", "w13", "w21", "w34", "hot"))
+		}},
+		{"or with a rare term", func() query.Query { return query.NewDisjunctionQuery(terms("w0", "w1", "w400")) }},
+		{"and in or", func() query.Query {
+			return query.NewDisjunctionQuery([]query.Query{query.NewConjunctionQuery(terms("w0", "w1")), termQueryOn("body", "hot")})
+		}},
+		{"or in and", func() query.Query {
+			return query.NewConjunctionQuery([]query.Query{query.NewDisjunctionQuery(terms("w0", "w1")), termQueryOn("body", "common")})
+		}},
+		{"match or", func() query.Query { return match("w0 w1 w2", query.MatchQueryOperatorOr) }},
 		{"match and", func() query.Query { return match("w0 w1", query.MatchQueryOperatorAnd) }},
 	}
 	// the ways of finding the hits, which score through different code
 	configs := []struct {
 		name  string
+		algo  string
 		bitmp int
 	}{
-		{"default", 16},
-		{"bitmaps", 1},
+		{"default", "", 16},
+		{"wand", "wand", 1 << 30},
+		{"maxscore, bitmaps", "maxscore", 1},
 	}
 
 	for _, model := range []string{index.DefaultScoringModel, index.BM25Scoring} {
@@ -161,6 +187,7 @@ func TestPerSegmentExplain(t *testing.T) {
 					}
 
 					for _, cfg := range configs {
+						restoreA := searcher.SetPerSegmentDisjunctionAlgo(cfg.algo)
 						restoreC := searcher.SetPerSegmentConjunctionBitmapMinCandidates(cfg.bitmp)
 						for _, size := range []int{1, 10, 30} {
 							what := fmt.Sprintf("%s/%s/size=%d", qc.name, cfg.name, size)
@@ -197,6 +224,7 @@ func TestPerSegmentExplain(t *testing.T) {
 							}
 						}
 						restoreC()
+						restoreA()
 					}
 				}
 			})
@@ -243,7 +271,7 @@ func TestPerSegmentExplainWithoutScoresExplainsNothing(t *testing.T) {
 	defer cleanup()
 	for _, sorted := range []bool{false, true} {
 		mkReq := func() *SearchRequest {
-			q := query.NewConjunctionQuery([]query.Query{termQueryOn("body", "even"), termQueryOn("body", "five")})
+			q := query.NewDisjunctionQuery([]query.Query{termQueryOn("body", "even"), termQueryOn("body", "five")})
 			r := NewSearchRequestOptions(q, 10, 2, true)
 			r.Score = ScoreNone
 			if sorted {

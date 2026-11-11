@@ -17,6 +17,7 @@ package searcher
 import (
 	"context"
 	"fmt"
+	"math"
 	"math/rand"
 	"sort"
 	"testing"
@@ -131,6 +132,23 @@ func inDocOrder(hits []oracleHit, from, size int) []oracleHit {
 
 type compositeBuilder func(fx *perSegFixture, terms []string, scored bool, model string) (
 	composite search.PerSegmentSearcher, termSearchers []*PerSegmentTermSearcher)
+
+func disjunctionBuilder(min int) compositeBuilder {
+	return func(fx *perSegFixture, terms []string, scored bool, model string) (search.PerSegmentSearcher, []*PerSegmentTermSearcher) {
+		var ts []*PerSegmentTermSearcher
+		var qs []search.PerSegmentSearcher
+		for _, term := range terms {
+			s := fx.termSearcher(term, scored, model)
+			ts = append(ts, s)
+			qs = append(qs, s)
+		}
+		opts := search.SearcherOptions{}
+		if !scored {
+			opts.Score = "none"
+		}
+		return fx.disjunction(qs, float64(min), opts), ts
+	}
+}
 
 func conjunctionBuilder() compositeBuilder {
 	return func(fx *perSegFixture, terms []string, scored bool, model string) (search.PerSegmentSearcher, []*PerSegmentTermSearcher) {
@@ -296,6 +314,109 @@ func runCompositeChecks(t *testing.T, builder compositeBuilder, conjunction bool
 
 func testPerSegmentConjunctionMatchesOracle(t *testing.T) {
 	runCompositeChecks(t, conjunctionBuilder(), true, 0)
+}
+
+// a minimum number of matching clauses isn't pruned, but has to be right
+func TestPerSegmentDisjunctionMinMatchesOracle(t *testing.T) {
+	for _, min := range []int{2, 3} {
+		fx := newPerSegFixture(t, perSegFixtureOpts{segments: 3, docsPerSeg: 1200, deleteEvery: 11, seed: 3})
+		for _, model := range []string{index.DefaultScoringModel, index.BM25Scoring} {
+			for _, terms := range compositeTermSets {
+				if len(terms) < min {
+					continue
+				}
+				_, ots := disjunctionBuilder(min)(fx, terms, true, model)
+				oracle := compositeOracle(t, ots, false, min)
+				for _, sz := range []struct{ size, from int }{{10, 0}, {500, 0}, {0, 0}} {
+					s, _ := disjunctionBuilder(min)(fx, terms, true, model)
+					if s.(search.OptimizedPerSegmentSearcher).CanCollectOptimized() {
+						t.Fatal("a minimum above 1 must not be optimized")
+					}
+					c := collect(t, s, fx, sz.size, sz.from)
+					what := fmt.Sprintf("min=%d %s %v %+v", min, model, terms, sz)
+					checkHits(t, what, c, best(oracle, sz.from, sz.size), true)
+					if c.Total() != uint64(len(oracle)) {
+						t.Fatalf("%s: total %d, want %d", what, c.Total(), len(oracle))
+					}
+				}
+			}
+		}
+	}
+}
+
+// the same checks, nested: a composite of composites, which only has the
+// generic path
+func TestPerSegmentNestedComposites(t *testing.T) {
+	fx := newPerSegFixture(t, perSegFixtureOpts{segments: 3, docsPerSeg: 1000, deleteEvery: 0, seed: 21})
+	for _, model := range []string{index.DefaultScoringModel, index.BM25Scoring} {
+		build := func(scored bool) (search.PerSegmentSearcher, []*PerSegmentTermSearcher) {
+			opts := search.SearcherOptions{}
+			if !scored {
+				opts.Score = "none"
+			}
+			mk := func(term string) *PerSegmentTermSearcher { return fx.termSearcher(term, scored, model) }
+			a, b, c, d := mk("alpha"), mk("bravo"), mk("charlie"), mk("delta")
+			// alpha AND (bravo OR (charlie AND delta))
+			inner := fx.conjunction([]search.PerSegmentSearcher{c, d}, opts)
+			mid := fx.disjunction([]search.PerSegmentSearcher{b, inner}, 1, opts)
+			top := fx.conjunction([]search.PerSegmentSearcher{a, mid}, opts)
+			return top, []*PerSegmentTermSearcher{a, b, c, d}
+		}
+
+		// the oracle, from the semantics: score(alpha AND (bravo OR (charlie AND delta)))
+		// with the query norms the nesting gives
+		top, ts := build(true)
+		_ = top
+		a, b, c, d := ts[0], ts[1], ts[2], ts[3]
+		type post = map[uint64]float32
+		toMap := func(s *PerSegmentTermSearcher) post {
+			rv := post{}
+			for seg, r := range s.Readers() {
+				if r == nil {
+					continue
+				}
+				for _, p := range postingsOf(t, s, seg) {
+					rv[r.Offset()+uint64(p.doc)] = p.score
+				}
+			}
+			return rv
+		}
+		pa, pb, pc, pd := toMap(a), toMap(b), toMap(c), toMap(d)
+		var oracle []oracleHit
+		for doc, sa := range pa {
+			sb, hasB := pb[doc]
+			sc, hasC := pc[doc]
+			sd, hasD := pd[doc]
+			hasInner := hasC && hasD
+			if !hasB && !hasInner {
+				continue
+			}
+			// mid: a disjunction of two clauses, bravo and the inner conjunction
+			var sum float32
+			m := 0
+			if hasB {
+				sum += sb
+				m++
+			}
+			if hasInner {
+				sum += sc + sd
+				m++
+			}
+			mid := sum * (float32(m) / 2)
+			oracle = append(oracle, oracleHit{doc, sa + mid})
+		}
+
+		for _, sz := range []struct{ size, from int }{{10, 0}, {300, 0}, {0, 0}} {
+			s, _ := build(true)
+			cs := collect(t, s, fx, sz.size, sz.from)
+			what := fmt.Sprintf("nested %s %+v", model, sz)
+			checkHits(t, what, cs, best(oracle, sz.from, sz.size), true)
+			if cs.Total() != uint64(len(oracle)) || cs.EarlyStopped() {
+				t.Fatalf("%s: total %d, want %d", what, cs.Total(), len(oracle))
+			}
+		}
+		_ = math.Pi
+	}
 }
 
 func testPerSegmentConjunctionWindowStress(t *testing.T) {
@@ -486,6 +607,87 @@ func TestPerSegmentConjunctionCount(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// A clause that is a disjunction or conjunction of one is its clause: a match of
+// one token is one, and an OR of those should be an OR of terms, to the bit, and
+// get the algorithms that work on terms.
+func TestPerSegmentUnwrapsSingleClauses(t *testing.T) {
+	fx := newPerSegFixture(t, perSegFixtureOpts{segments: 3, docsPerSeg: 2000, deleteEvery: 7, seed: 51})
+	for _, model := range []string{index.DefaultScoringModel, index.BM25Scoring} {
+		for _, scored := range []bool{true, false} {
+			opts := search.SearcherOptions{}
+			if !scored {
+				opts.Score = "none"
+			}
+			mk := func(wrapped bool, conjunction bool, terms ...string) search.PerSegmentSearcher {
+				var qs []search.PerSegmentSearcher
+				for _, term := range terms {
+					var c search.PerSegmentSearcher = fx.termSearcher(term, scored, model)
+					if wrapped {
+						if (len(qs)+1)%2 == 0 {
+							c = fx.conjunction([]search.PerSegmentSearcher{c}, opts)
+						} else {
+							c = fx.disjunction([]search.PerSegmentSearcher{c}, 1, opts)
+						}
+					}
+					qs = append(qs, c)
+				}
+				if conjunction {
+					return fx.conjunction(qs, opts)
+				}
+				return fx.disjunction(qs, 1, opts)
+			}
+
+			for _, conjunction := range []bool{false, true} {
+				terms := []string{"alpha", "bravo", "charlie", "delta"}
+				wrapped := mk(true, conjunction, terms...)
+
+				// they are made of terms: the algorithms apply
+				switch w := wrapped.(type) {
+				case *PerSegmentDisjunctionSearcher:
+					if w.terms == nil || !w.pruningApplies() {
+						t.Fatal("an OR of one clause queries should be an OR of terms")
+					}
+				case *PerSegmentConjunctionSearcher:
+					if w.terms == nil || !w.pruningApplies() {
+						t.Fatal("an AND of one clause queries should be an AND of terms")
+					}
+				}
+
+				_ = wrapped.Close()
+
+				for _, sz := range []struct{ size, from int }{{5, 0}, {50, 3}, {0, 0}} {
+					what := fmt.Sprintf("%s scored=%v conj=%v %+v", model, scored, conjunction, sz)
+					a := collect(t, mk(true, conjunction, terms...), fx, sz.size, sz.from)
+					b := collect(t, mk(false, conjunction, terms...), fx, sz.size, sz.from)
+					ra, rb := a.Results(), b.Results()
+					if len(ra) != len(rb) || a.Total() != b.Total() || a.EarlyStopped() != b.EarlyStopped() {
+						t.Fatalf("%s: %d hits / total %d vs %d hits / total %d", what, len(ra), a.Total(), len(rb), b.Total())
+					}
+					for i := range ra {
+						if ra[i].IndexInternalID.Value() != rb[i].IndexInternalID.Value() || ra[i].Score != rb[i].Score {
+							t.Fatalf("%s: hit %d: %v/%v vs %v/%v", what, i, ra[i].IndexInternalID.Value(), ra[i].Score,
+								rb[i].IndexInternalID.Value(), rb[i].Score)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// a disjunction that wants two of its one clause matches nothing, whatever it
+	// is wrapped in: it is not its clause
+	s := fx.termSearcher("alpha", true, index.DefaultScoringModel)
+	never := fx.disjunction([]search.PerSegmentSearcher{s}, 2, search.SearcherOptions{})
+	outer := fx.disjunction([]search.PerSegmentSearcher{never, fx.termSearcher("bravo", true, index.DefaultScoringModel)}, 1, search.SearcherOptions{})
+	if outer.terms != nil {
+		t.Fatal("a disjunction with a minimum above its one clause must not be unwrapped")
+	}
+	c := collect(t, outer, fx, 5, 0)
+	if c.Total() == 0 {
+		t.Fatal("the bravo clause still matches")
 	}
 }
 

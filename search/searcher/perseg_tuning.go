@@ -18,10 +18,19 @@ import "sync/atomic"
 
 // Tuning of the per segment algorithms: where the choice between two algorithms
 // that give the same answer is one to make, these are what tests and benchmarks
-// use to force it. They are for whoever wants to compare algorithms; the
-// defaults are right for searching. They are atomics, so
+// use to force it. Like DisjunctionHeapTakeover they are for whoever wants to
+// compare algorithms; the defaults are right for searching. They are atomics, so
 // changing one while searches are running is safe -- it takes effect for the
 // segments that start after.
+
+const (
+	disjunctionAlgoAuto int32 = iota
+	disjunctionAlgoWAND
+	disjunctionAlgoMaxScore
+)
+
+// disjunctionAlgo is the algorithm that finds the best hits of a plain OR of terms
+var disjunctionAlgo atomic.Int32
 
 const (
 	conjAlgoAuto int32 = iota
@@ -65,6 +74,21 @@ func SetPerSegmentConjunctionAlgo(algo string, ratio int) (restore func()) {
 		conjCandidateRatio.Store(int32(min(ratio, 1<<30)))
 	}
 	return func() { conjAlgo.Store(prevAlgo); conjCandidateRatio.Store(prevRatio) }
+}
+
+// SetPerSegmentDisjunctionAlgo makes the searchers of a plain OR of terms use the
+// algorithm named ("wand", "maxscore", or anything else for what fits best), and
+// returns a function that puts back what was.
+func SetPerSegmentDisjunctionAlgo(algo string) (restore func()) {
+	next := disjunctionAlgoAuto
+	switch algo {
+	case "wand":
+		next = disjunctionAlgoWAND
+	case "maxscore":
+		next = disjunctionAlgoMaxScore
+	}
+	prev := disjunctionAlgo.Swap(next)
+	return func() { disjunctionAlgo.Store(prev) }
 }
 
 // SetPerSegmentConjunctionBitmapMinCandidates sets how many of the leader's postings

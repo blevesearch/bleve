@@ -31,7 +31,10 @@ func compareOnLargeSegments(t *testing.T, idx Index) {
 		"term 10%":  term("mk10"),
 		"term 50%":  term("mk50"),
 		"term rare": term("mk01"),
-		"and":       query.NewConjunctionQuery([]query.Query{term("mk50"), term("mk10")}),
+		"or":        query.NewDisjunctionQuery([]query.Query{term("mk10"), term("mk1"), term("mk01")}),
+		"or of 5": query.NewDisjunctionQuery([]query.Query{
+			term("mk50"), term("mk10"), term("mk1"), term("mk01"), term("w3")}),
+		"and": query.NewConjunctionQuery([]query.Query{term("mk50"), term("mk10")}),
 		"and of 3": query.NewConjunctionQuery([]query.Query{
 			term("mk100"), term("mk50"), term("w0")}),
 	}

@@ -15,6 +15,7 @@
 package searcher
 
 import (
+	"fmt"
 	"sort"
 
 	"github.com/blevesearch/bleve/v2/search"
@@ -60,6 +61,10 @@ func regularCount(c perSegChild) uint64 {
 		for _, child := range s.children {
 			sum += regularCount(child)
 		}
+	case *PerSegmentDisjunctionSearcher:
+		for _, child := range s.children {
+			sum += regularCount(child)
+		}
 	default:
 		return c.Count()
 	}
@@ -90,6 +95,15 @@ func explainClause(c perSegChild, wraps []wrapKind, seg int, doc uint64, build b
 		case wrapConjunction:
 			// the sum of one score
 			e = &search.Explanation{Value: e.Value, Message: "sum of:", Children: []*search.Explanation{e}}
+		case wrapDisjunction:
+			// the sum of one score times a coord of 1 of 1
+			raw := &search.Explanation{Value: e.Value, Message: "sum of:", Children: []*search.Explanation{e}}
+			e = &search.Explanation{
+				Value:   float64(disjunctionScore(float32(e.Value), 1, 1)),
+				Message: "product of:",
+				Children: []*search.Explanation{raw,
+					{Value: float64(disjunctionCoord(1, 1)), Message: "coord(1/1)"}},
+			}
 		}
 	}
 	return e, true, nil
@@ -156,4 +170,67 @@ func (s *PerSegmentConjunctionSearcher) explain(seg int, doc uint64, build bool)
 		children[i] = expls[pos]
 	}
 	return &search.Explanation{Value: float64(sum), Message: "sum of:", Children: children}, true, nil
+}
+
+// ExplainMatch implements search.PerSegmentSearcher.
+func (s *PerSegmentDisjunctionSearcher) ExplainMatch(seg int, doc uint64) (*search.Explanation, bool, error) {
+	return s.explain(seg, doc, true)
+}
+
+// explain implements perSegChild. A disjunction's score is the sum of the scores
+// of the clauses that match times the share of the clauses that do (coord).
+func (s *PerSegmentDisjunctionSearcher) explain(seg int, doc uint64, build bool) (*search.Explanation, bool, error) {
+	var expls []*search.Explanation // nil where the clause doesn't match
+	if build {
+		expls = make([]*search.Explanation, len(s.children))
+	}
+	matches := 0
+	var sum float32
+	for i, c := range s.children {
+		e, ok, err := explainClause(c, s.wrapsOf(i), seg, doc, build)
+		if err != nil {
+			return nil, false, err
+		}
+		if !ok {
+			continue
+		}
+		matches++
+		if build {
+			expls[i] = e
+			sum += float32(e.Value)
+		}
+	}
+	if matches == 0 || matches < s.min {
+		return nil, false, nil
+	}
+	if !build {
+		return nil, true, nil
+	}
+	matched := make([]*search.Explanation, 0, matches)
+	if len(s.children) <= DisjunctionHeapTakeover {
+		// a regular disjunction of few clauses lists them by count; of many it is
+		// a heap, which lists them in the order it finds them
+		for _, pos := range regularOrder(s.children) {
+			if expls[pos] != nil {
+				matched = append(matched, expls[pos])
+			}
+		}
+	} else {
+		for _, e := range expls {
+			if e != nil {
+				matched = append(matched, e)
+			}
+		}
+	}
+	n := len(s.children)
+	raw := &search.Explanation{Value: float64(sum), Message: "sum of:", Children: matched}
+	return &search.Explanation{
+		Value:   float64(disjunctionScore(sum, matches, float32(n))),
+		Message: "product of:",
+		Children: []*search.Explanation{
+			raw,
+			{Value: float64(disjunctionCoord(matches, float32(n))), Message: fmt.Sprintf("coord(%d/%d)", matches, n)},
+		},
+		PartialMatch: matches != n,
+	}, true, nil
 }

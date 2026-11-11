@@ -232,6 +232,7 @@ type wrapKind uint8
 
 const (
 	wrapConjunction wrapKind = iota + 1
+	wrapDisjunction
 )
 
 // unwrapSingleKinds returns what a one clause disjunction or conjunction is: its
@@ -249,6 +250,13 @@ func unwrapSingleKinds(c perSegChild) (perSegChild, []wrapKind) {
 	var kinds []wrapKind
 	for {
 		switch w := c.(type) {
+		case *PerSegmentDisjunctionSearcher:
+			if len(w.children) == 1 && w.min <= 1 {
+				// what its clause was wrapped in is under it
+				kinds = append(append(kinds, wrapDisjunction), w.wrapsOf(0)...)
+				c = w.children[0]
+				continue
+			}
 		case *PerSegmentConjunctionSearcher:
 			if len(w.children) == 1 {
 				kinds = append(append(kinds, wrapConjunction), w.wrapsOf(0)...)
@@ -258,14 +266,4 @@ func unwrapSingleKinds(c perSegChild) (perSegChild, []wrapKind) {
 		}
 		return c, kinds
 	}
-}
-
-// prunable reports whether the scores of the cursors can be bounded
-func prunable(curs []*termCursor) bool {
-	for _, c := range curs {
-		if !c.scorer.Prunable() {
-			return false
-		}
-	}
-	return true
 }

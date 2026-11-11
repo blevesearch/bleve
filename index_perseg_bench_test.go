@@ -50,6 +50,9 @@ func TestPerSegmentSearchBench(t *testing.T) {
 		t.Skip("set PERSEG_BENCH=1 to run")
 	}
 	numDocs := envInt("PERSEG_BENCH_DOCS", 200000)
+	// PERSEG_DISJ=wand|maxscore picks the algorithm of ORs, for comparisons
+	restoreAlgo := searcher.SetPerSegmentDisjunctionAlgo(os.Getenv("PERSEG_DISJ"))
+	defer restoreAlgo()
 	// PERSEG_CONJ_MINCAND=n sets how many candidates a window of an AND needs to
 	// be done on bitmaps (a huge number turns that off)
 	restoreConj := searcher.SetPerSegmentConjunctionBitmapMinCandidates(envInt("PERSEG_CONJ_MINCAND", 16))
@@ -180,6 +183,7 @@ func TestPerSegmentSearchBench(t *testing.T) {
 		{"or-zipf-2", orQ("w0", "w1")},
 		{"or-zipf-5", orQ("w0", "w1", "w2", "w3", "w4")},
 		{"or-zipf-mix", orQ("w0", "w10", "w100", "w1000", "mk1")},
+		{"match-or-3", matchQ("w2 w30 w400", query.MatchQueryOperatorOr)},
 		{"match-and-2", matchQ("w2 w30", query.MatchQueryOperatorAnd)},
 	}
 	// the queries that are built of those

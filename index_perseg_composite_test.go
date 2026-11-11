@@ -30,6 +30,12 @@ func terms(names ...string) []query.Query {
 	return rv
 }
 
+func disjunctionOf(min float64, names ...string) query.Query {
+	dq := query.NewDisjunctionQuery(terms(names...))
+	dq.SetMin(min)
+	return dq
+}
+
 func matchBody(text string, op query.MatchQueryOperator) query.Query {
 	mq := query.NewMatchQuery(text)
 	mq.SetField("body")
@@ -43,11 +49,24 @@ type compositeQueryCase struct {
 }
 
 var compositeQueryCases = []compositeQueryCase{
+	{"or of 3 terms", func() query.Query { return disjunctionOf(1, "common", "even", "five") }},
+	{"or of rare terms", func() query.Query { return disjunctionOf(1, "rare", "mid", "alpha") }},
+	{"or with a term that is nowhere", func() query.Query { return disjunctionOf(1, "common", "nowhere", "five") }},
+	{"or of 2 terms, minimum 2", func() query.Query { return disjunctionOf(2, "even", "five", "mid") }},
 	{"and of 2 terms", func() query.Query { return query.NewConjunctionQuery(terms("common", "even")) }},
 	{"and of 3 terms", func() query.Query { return query.NewConjunctionQuery(terms("even", "five", "mid")) }},
 	{"and with a rare term", func() query.Query { return query.NewConjunctionQuery(terms("common", "rare")) }},
 	{"and with a term that is nowhere", func() query.Query { return query.NewConjunctionQuery(terms("common", "nowhere")) }},
+	{"nested: and of (or) and a term", func() query.Query {
+		return query.NewConjunctionQuery([]query.Query{disjunctionOf(1, "even", "five"), termQueryOn("body", "common")})
+	}},
+	{"nested: or of (and) and a term", func() query.Query {
+		return query.NewDisjunctionQuery([]query.Query{query.NewConjunctionQuery(terms("even", "five")), termQueryOn("body", "mid")})
+	}},
+	{"match, or", func() query.Query { return matchBody("common even five", query.MatchQueryOperatorOr) }},
 	{"match, and", func() query.Query { return matchBody("common even five", query.MatchQueryOperatorAnd) }},
+	{"match of one term", func() query.Query { return matchBody("common", query.MatchQueryOperatorOr) }},
+	{"match of nothing", func() query.Query { return matchBody("", query.MatchQueryOperatorOr) }},
 }
 
 // compareCompositeResults is compareSearchResults for results of a search that
@@ -201,7 +220,10 @@ func TestPerSegmentCompositesFallBack(t *testing.T) {
 		mq.SetFuzziness(1)
 		return mq
 	}
-	for name, q := range map[string]func() query.Query{"mixed": mixed, "fuzzy match": fuzzyMatch} {
+	for name, q := range map[string]func() query.Query{"mixed": mixed, "fuzzy match": fuzzyMatch,
+		"or with a phrase": func() query.Query {
+			return query.NewDisjunctionQuery([]query.Query{termQueryOn("body", "common"), query.NewMatchPhraseQuery("even five")})
+		}} {
 		ps := perSegmentSearches.Load()
 		res, err := idx.Search(NewSearchRequest(q()))
 		if err != nil {
