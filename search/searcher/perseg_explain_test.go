@@ -31,6 +31,13 @@ func TestPerSegmentExplanationsAgreeWithTheSearch(t *testing.T) {
 	for _, model := range []string{"", index.BM25Scoring} {
 		opts := search.SearcherOptions{}
 		term := func(s string) *PerSegmentTermSearcher { return fx.termSearcher(s, true, model) }
+		mustBuild := func(s *PerSegmentBooleanSearcher, err error) *PerSegmentBooleanSearcher {
+			t.Helper()
+			if err != nil {
+				t.Fatal(err)
+			}
+			return s
+		}
 		shapes := []struct {
 			name string
 			mk   func() perSegChild
@@ -49,6 +56,16 @@ func TestPerSegmentExplanationsAgreeWithTheSearch(t *testing.T) {
 				inner := fx.conjunction([]search.PerSegmentSearcher{term("charlie"), term("delta")}, opts)
 				mid := fx.disjunction([]search.PerSegmentSearcher{term("echo"), inner}, 1, opts)
 				return fx.conjunction([]search.PerSegmentSearcher{term("bravo"), mid}, opts)
+			}},
+			{"must not", func() perSegChild {
+				return mustBuild(NewPerSegmentBooleanSearcher(term("bravo"), nil, term("charlie"), opts))
+			}},
+			{"must should not", func() perSegChild {
+				return mustBuild(NewPerSegmentBooleanSearcher(term("bravo"), term("delta"), term("charlie"), opts))
+			}},
+			{"should not", func() perSegChild {
+				should := fx.disjunction([]search.PerSegmentSearcher{term("delta"), term("echo")}, 1, opts)
+				return mustBuild(NewPerSegmentBooleanSearcher(nil, should, term("charlie"), opts))
 			}},
 		}
 		for _, sh := range shapes {

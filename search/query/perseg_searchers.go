@@ -44,6 +44,7 @@ var (
 	_ PerSegmentQuery = (*MatchQuery)(nil)
 	_ PerSegmentQuery = (*ConjunctionQuery)(nil)
 	_ PerSegmentQuery = (*DisjunctionQuery)(nil)
+	_ PerSegmentQuery = (*BooleanQuery)(nil)
 	_ PerSegmentQuery = (*QueryStringQuery)(nil)
 )
 
@@ -199,6 +200,69 @@ func (q *DisjunctionQuery) PerSegmentSearcher(ctx context.Context, i index.Index
 	rv, err := searcher.NewPerSegmentDisjunctionSearcher(ss, q.Min, options)
 	if err != nil {
 		closePerSegmentSearchers(ss)
+		return nil, err
+	}
+	return rv, nil
+}
+
+// PerSegmentSearcher implements PerSegmentQuery. A filter is a searcher that is
+// walked a doc at a time alongside, and a boolean with nothing to start from but
+// what it excludes needs a searcher of all the docs: neither is served.
+func (q *BooleanQuery) PerSegmentSearcher(ctx context.Context, i index.IndexReader, m mapping.IndexMapping,
+	options search.SearcherOptions) (search.PerSegmentSearcher, error) {
+	if q.Filter != nil || (q.Must == nil && q.Should == nil) {
+		return nil, search.ErrPerSegmentUnsupported
+	}
+
+	// a clause that can't match is left out, like the regular searchers do
+	build := func(clause Query, opts search.SearcherOptions) (search.PerSegmentSearcher, error) {
+		if clause == nil {
+			return nil, nil
+		}
+		sr, err := perSegmentSearcherOf(ctx, clause, i, m, opts)
+		if err != nil {
+			return nil, err
+		}
+		if _, ok := sr.(*searcher.PerSegmentMatchNoneSearcher); ok {
+			return nil, nil
+		}
+		return sr, nil
+	}
+
+	// what is excluded is not scored, which spares decoding the frequencies and
+	// norms of its postings
+	mustNotOptions := options
+	mustNotOptions.Score = "none"
+	mustNot, err := build(q.MustNot, mustNotOptions)
+	if err != nil {
+		return nil, err
+	}
+	must, err := build(q.Must, options)
+	if err != nil {
+		closePerSegmentSearchers([]search.PerSegmentSearcher{mustNot})
+		return nil, err
+	}
+	should, err := build(q.Should, options)
+	if err != nil {
+		closePerSegmentSearchers([]search.PerSegmentSearcher{mustNot, must})
+		return nil, err
+	}
+
+	switch {
+	case must == nil && should == nil && mustNot == nil:
+		return searcher.NewPerSegmentMatchNoneSearcher(), nil
+	case must != nil && should == nil && mustNot == nil:
+		return must, nil // just the one clause
+	case must == nil && should != nil && mustNot == nil:
+		return should, nil
+	case must == nil && should == nil:
+		// only what is excluded: it needs all the docs to start from
+		closePerSegmentSearchers([]search.PerSegmentSearcher{mustNot})
+		return nil, search.ErrPerSegmentUnsupported
+	}
+	rv, err := searcher.NewPerSegmentBooleanSearcher(must, should, mustNot, options)
+	if err != nil {
+		closePerSegmentSearchers([]search.PerSegmentSearcher{must, should, mustNot})
 		return nil, err
 	}
 	return rv, nil

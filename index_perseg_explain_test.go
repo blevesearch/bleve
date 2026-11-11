@@ -107,6 +107,9 @@ func TestPerSegmentExplain(t *testing.T) {
 		m.SetOperator(op)
 		return m
 	}
+	boolQ := query.NewBooleanQuery(terms("w0"), terms("hot"), terms("w2"))
+	minShould := query.NewBooleanQuery(terms("w2"), terms("w0", "w1", "hot"), nil)
+	minShould.SetMinShould(2)
 	minTwo := query.NewDisjunctionQuery(terms("w0", "w1", "w2", "hot"))
 	minTwo.SetMin(2)
 	boostedOr := query.NewDisjunctionQuery(terms("w0", "w1", "w2"))
@@ -134,6 +137,18 @@ func TestPerSegmentExplain(t *testing.T) {
 		{"or of 7", func() query.Query {
 			return query.NewDisjunctionQuery(terms("w0", "w1", "w2", "w3", "w4", "w5", "hot"))
 		}},
+		{"boolean: musts only", func() query.Query { return query.NewBooleanQuery(terms("w0", "w1"), nil, nil) }},
+		{"boolean: shoulds only", func() query.Query { return query.NewBooleanQuery(nil, terms("w0", "w1", "hot"), nil) }},
+		{"boolean: shoulds, must not", func() query.Query { return query.NewBooleanQuery(nil, terms("w0", "w1"), terms("w2")) }},
+		{"boolean: required shoulds", func() query.Query { return minShould }},
+		{"boolean: composite clauses", func() query.Query {
+			return query.NewBooleanQuery([]query.Query{query.NewDisjunctionQuery(terms("w0", "w1"))},
+				[]query.Query{query.NewConjunctionQuery(terms("w2", "w3"))},
+				[]query.Query{query.NewDisjunctionQuery(terms("w4", "w5"))})
+		}},
+		{"boolean in and", func() query.Query {
+			return query.NewConjunctionQuery([]query.Query{query.NewBooleanQuery(terms("w0"), terms("w1"), nil), termQueryOn("body", "w2")})
+		}},
 		{"or with a minimum of two", func() query.Query { return minTwo }},
 		{"boosted or", func() query.Query { return boostedOr }},
 		{"boosted and", func() query.Query { return boostedAnd }},
@@ -153,8 +168,10 @@ func TestPerSegmentExplain(t *testing.T) {
 		{"or in and", func() query.Query {
 			return query.NewConjunctionQuery([]query.Query{query.NewDisjunctionQuery(terms("w0", "w1")), termQueryOn("body", "common")})
 		}},
+		{"boolean", func() query.Query { return boolQ }},
 		{"match or", func() query.Query { return match("w0 w1 w2", query.MatchQueryOperatorOr) }},
 		{"match and", func() query.Query { return match("w0 w1", query.MatchQueryOperatorAnd) }},
+		{"query string", func() query.Query { return query.NewQueryStringQuery("+body:w0 body:hot -body:w2") }},
 	}
 	// the ways of finding the hits, which score through different code
 	configs := []struct {

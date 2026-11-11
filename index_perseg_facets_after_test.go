@@ -32,6 +32,10 @@ func facetTestQueries() map[string]func() query.Query {
 		"or": func() query.Query {
 			return query.NewDisjunctionQuery([]query.Query{termQueryOn("body", "even"), termQueryOn("body", "mid")})
 		},
+		"must not": func() query.Query {
+			return query.NewBooleanQuery([]query.Query{termQueryOn("body", "common")}, nil,
+				[]query.Query{termQueryOn("body", "five")})
+		},
 	}
 }
 

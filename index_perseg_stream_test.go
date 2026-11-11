@@ -42,6 +42,10 @@ func streamTestQueries() map[string]func() query.Query {
 			return query.NewConjunctionQuery([]query.Query{termQueryOn("body", "common"),
 				query.NewDisjunctionQuery(terms("even", "five"))})
 		},
+		"boolean": func() query.Query {
+			return booleanOf(terms("common"), terms("even", "rare"), terms("five"), 0)
+		},
+		"query string":  func() query.Query { return queryString("body:common +body:even -body:rare") },
 		"and, one rare": func() query.Query { return query.NewConjunctionQuery(terms("common", "rare")) },
 	}
 }

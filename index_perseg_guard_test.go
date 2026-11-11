@@ -100,6 +100,12 @@ func TestPerSegmentSearcherIsRefusedWhenItCannotServe(t *testing.T) {
 			q.SetFuzziness(1)
 			return q
 		}(), reader, opts},
+		"a boolean with a filter": {func() query.Query {
+			b := booleanOf(terms("common"), nil, nil, 0)
+			b.Filter = termQueryOn("body", "even")
+			return b
+		}(), reader, opts},
+		"a boolean that only excludes": {booleanOf(nil, nil, terms("common"), 0), reader, opts},
 		"a disjunction with scores broken down": {func() query.Query {
 			d := query.NewDisjunctionQuery(terms("common", "even"))
 			d.RetrieveScoreBreakdown(true)
@@ -299,6 +305,8 @@ func TestPerSegmentSearcherBuildsThatFailCloseTheirClauses(t *testing.T) {
 		q.SetFuzziness(1)
 		return q
 	}
+	filtered := booleanOf(terms("common"), terms("even"), nil, 0)
+	filtered.Filter = termQueryOn("body", "five")
 
 	orig := searcher.DisjunctionMaxClauseCount
 	searcher.DisjunctionMaxClauseCount = 2
@@ -308,6 +316,9 @@ func TestPerSegmentSearcherBuildsThatFailCloseTheirClauses(t *testing.T) {
 		// the clause that is refused comes last, after the others were built
 		"an and with a fuzzy match last": query.NewConjunctionQuery([]query.Query{termQueryOn("body", "common"), termQueryOn("body", "even"), fuzzy()}),
 		"an or with a fuzzy match last":  query.NewDisjunctionQuery([]query.Query{termQueryOn("body", "common"), fuzzy()}),
+		"a boolean with a filter":        filtered,
+		"a boolean that only excludes":   booleanOf(nil, nil, terms("common"), 0),
+		"a boolean, its should refused":  booleanOf(terms("common"), []query.Query{fuzzy()}, terms("five"), 0),
 		// too many clauses: all of them built, then the disjunction fails
 		"an or of too many clauses": query.NewDisjunctionQuery(terms("common", "even", "five")),
 	} {

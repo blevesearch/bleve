@@ -37,6 +37,8 @@ func compareOnLargeSegments(t *testing.T, idx Index) {
 		"and": query.NewConjunctionQuery([]query.Query{term("mk50"), term("mk10")}),
 		"and of 3": query.NewConjunctionQuery([]query.Query{
 			term("mk100"), term("mk50"), term("w0")}),
+		"must not":    query.NewBooleanQuery([]query.Query{term("mk50")}, nil, []query.Query{term("mk10")}),
+		"must should": query.NewBooleanQuery([]query.Query{term("mk50")}, []query.Query{term("mk10")}, nil),
 	}
 	f := func(v float64) *float64 { return &v }
 	type variant struct {

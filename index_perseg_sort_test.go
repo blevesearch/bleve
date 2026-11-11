@@ -299,6 +299,10 @@ func TestPerSegmentSortedSearchMatchesRegularSearch(t *testing.T) {
 		"and": func() query.Query {
 			return query.NewConjunctionQuery([]query.Query{termQueryOn("body", "common"), termQueryOn("body", "even")})
 		},
+		"must not": func() query.Query {
+			return query.NewBooleanQuery([]query.Query{termQueryOn("body", "common")}, nil,
+				[]query.Query{termQueryOn("body", "five")})
+		},
 	}
 	pages := []struct{ size, from int }{{10, 0}, {7, 3}, {50, 120}, {5000, 0}, {20, 3000}, {0, 0}}
 

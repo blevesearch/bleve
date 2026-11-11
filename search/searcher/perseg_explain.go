@@ -40,11 +40,9 @@ type clausesByCount struct {
 }
 
 func (c clausesByCount) Len() int { return len(c.clauses) }
-
 func (c clausesByCount) Less(i, j int) bool {
 	return regularCount(c.clauses[i]) < regularCount(c.clauses[j])
 }
-
 func (c clausesByCount) Swap(i, j int) {
 	c.clauses[i], c.clauses[j] = c.clauses[j], c.clauses[i]
 	c.pos[i], c.pos[j] = c.pos[j], c.pos[i]
@@ -64,6 +62,13 @@ func regularCount(c perSegChild) uint64 {
 	case *PerSegmentDisjunctionSearcher:
 		for _, child := range s.children {
 			sum += regularCount(child)
+		}
+	case *PerSegmentBooleanSearcher:
+		if s.must != nil {
+			sum += regularCount(s.must)
+		}
+		if s.should != nil {
+			sum += regularCount(s.should)
 		}
 	default:
 		return c.Count()
@@ -233,4 +238,58 @@ func (s *PerSegmentDisjunctionSearcher) explain(seg int, doc uint64, build bool)
 		},
 		PartialMatch: matches != n,
 	}, true, nil
+}
+
+// ExplainMatch implements search.PerSegmentSearcher.
+func (s *PerSegmentBooleanSearcher) ExplainMatch(seg int, doc uint64) (*search.Explanation, bool, error) {
+	return s.explain(seg, doc, true)
+}
+
+// explain implements perSegChild. A boolean's score is the sum of the scores of
+// its required clause and, where it matches, its optional one.
+func (s *PerSegmentBooleanSearcher) explain(seg int, doc uint64, build bool) (*search.Explanation, bool, error) {
+	var children []*search.Explanation
+	var sum float32
+	matched := false
+	if s.must != nil {
+		e, ok, err := explainClause(s.must, s.mustWraps, seg, doc, build)
+		if err != nil || !ok {
+			return nil, false, err
+		}
+		matched = true
+		if build {
+			children = append(children, e)
+			sum += float32(e.Value)
+		}
+	}
+	if s.mustNot != nil {
+		// whether it is a match is all that is asked of it: nothing is built
+		_, excluded, err := explainClause(s.mustNot, s.mustNotWraps, seg, doc, false)
+		if err != nil || excluded {
+			return nil, false, err
+		}
+	}
+	if s.should != nil {
+		e, ok, err := explainClause(s.should, s.shouldWraps, seg, doc, build)
+		if err != nil {
+			return nil, false, err
+		}
+		switch {
+		case ok:
+			matched = true
+			if build {
+				children = append(children, e)
+				sum += float32(e.Value)
+			}
+		case s.must == nil || s.shouldRequired:
+			return nil, false, nil
+		}
+	}
+	if !matched {
+		return nil, false, nil
+	}
+	if !build {
+		return nil, true, nil
+	}
+	return &search.Explanation{Value: float64(sum), Message: "sum of:", Children: children}, true, nil
 }

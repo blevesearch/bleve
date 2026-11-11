@@ -127,10 +127,12 @@ func TestPerSegmentSearchersAreTheirOwnKind(t *testing.T) {
 	m := NewIndexMapping()
 	opts := search.SearcherOptions{}
 	for name, q := range map[string]query.Query{
-		"term":        termQueryOn("body", "common"),
-		"conjunction": query.NewConjunctionQuery(terms("common", "even")),
-		"disjunction": query.NewDisjunctionQuery(terms("common", "even")),
-		"match":       query.NewMatchQuery("common even"),
+		"term":         termQueryOn("body", "common"),
+		"conjunction":  query.NewConjunctionQuery(terms("common", "even")),
+		"disjunction":  query.NewDisjunctionQuery(terms("common", "even")),
+		"boolean":      booleanOf(terms("common"), terms("even"), terms("five"), 0),
+		"match":        query.NewMatchQuery("common even"),
+		"query string": query.NewQueryStringQuery("+body:common body:even"),
 	} {
 		if mq, ok := q.(*query.MatchQuery); ok {
 			mq.SetField("body")
@@ -151,8 +153,10 @@ func TestPerSegmentSearchersAreTheirOwnKind(t *testing.T) {
 		}); isSearcher {
 			t.Fatalf("%s: %T can be iterated one DocumentMatch at a time", name, ps)
 		}
-		if _, ok := ps.(search.OptimizedPerSegmentSearcher); !ok && name != "match" {
-			t.Fatalf("%s: %T has no optimized path", name, ps)
+		// a boolean has only NextMatch
+		isBoolean := name == "boolean" || name == "query string"
+		if _, ok := ps.(search.OptimizedPerSegmentSearcher); ok == isBoolean && name != "match" {
+			t.Fatalf("%s: %T has an optimized path: %v", name, ps, ok)
 		}
 		if err := ps.Close(); err != nil {
 			t.Fatalf("%s: %v", name, err)

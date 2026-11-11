@@ -677,6 +677,25 @@ func TestPerSegmentNestedAndBooleanOnBigSegments(t *testing.T) {
 		{"and of two ors", func() query.Query {
 			return query.NewConjunctionQuery([]query.Query{or("w0", "w3"), or("w1", "w2", "w4")})
 		}},
+		{"boolean: must, should and must not", func() query.Query {
+			return query.NewBooleanQuery(terms("w0"), terms("w1", "w5"), terms("w2"))
+		}},
+		{"boolean: must with ors", func() query.Query {
+			return query.NewBooleanQuery([]query.Query{or("w0", "w1")}, []query.Query{or("w2", "w3")}, []query.Query{or("w4", "w6")})
+		}},
+		{"boolean: should only", func() query.Query { return query.NewBooleanQuery(nil, terms("w0", "w1", "w5"), nil) }},
+		{"boolean: should, must not", func() query.Query {
+			return query.NewBooleanQuery(nil, terms("w0", "w1"), terms("w3", "w4"))
+		}},
+		{"boolean: a rare must and a dense should", func() query.Query {
+			return query.NewBooleanQuery(terms("hot"), terms("w0", "w1"), terms("w2"))
+		}},
+		{"boolean: a dense must and a rare should", func() query.Query {
+			return query.NewBooleanQuery(terms("w0"), terms("w400", "w600"), nil)
+		}},
+		{"boolean: must not rare", func() query.Query {
+			return query.NewBooleanQuery(terms("w0", "w1"), nil, terms("hot"))
+		}},
 	}
 	for _, model := range []string{index.DefaultScoringModel, index.BM25Scoring} {
 		for _, deletions := range []bool{false, true} {
