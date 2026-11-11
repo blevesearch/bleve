@@ -37,6 +37,9 @@ func matchNothing() query.Query {
 // several kinds, and could not be told from a regular tree otherwise.
 func TestPerSegmentClausesThatMatchNothing(t *testing.T) {
 	cases := []shapeCase{
+		{"and with a match of nothing", func() query.Query {
+			return query.NewConjunctionQuery([]query.Query{termQueryOn("body", "common"), matchNothing()})
+		}, true, false},
 		{"bool: should and a must that matches nothing", func() query.Query {
 			return booleanOf([]query.Query{matchNothing()}, terms("even"), nil, 0)
 		}, true, false},
@@ -89,8 +92,9 @@ func TestPerSegmentSearchersAreTheirOwnKind(t *testing.T) {
 	m := NewIndexMapping()
 	opts := search.SearcherOptions{}
 	for name, q := range map[string]query.Query{
-		"term":  termQueryOn("body", "common"),
-		"match": query.NewMatchQuery("common"),
+		"term":        termQueryOn("body", "common"),
+		"conjunction": query.NewConjunctionQuery(terms("common", "even")),
+		"match":       query.NewMatchQuery("common"),
 	} {
 		if mq, ok := q.(*query.MatchQuery); ok {
 			mq.SetField("body")

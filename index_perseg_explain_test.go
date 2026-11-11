@@ -22,6 +22,7 @@ import (
 
 	"github.com/blevesearch/bleve/v2/search"
 	"github.com/blevesearch/bleve/v2/search/query"
+	"github.com/blevesearch/bleve/v2/search/searcher"
 	index "github.com/blevesearch/bleve_index_api"
 )
 
@@ -87,6 +88,122 @@ func compareExplanationsOrdered(t *testing.T, what, path string, got, want *sear
 	}
 }
 
+// The hits of a search for the per segment path come with explanations, built
+// once the hits are known; the score at the root is the score the hit was ranked
+// by, to the bit, and the tree is that of the regular path.
+func TestPerSegmentExplain(t *testing.T) {
+	terms := func(names ...string) []query.Query {
+		rv := make([]query.Query, len(names))
+		for i, n := range names {
+			rv[i] = termQueryOn("body", n)
+		}
+		return rv
+	}
+	boosted := termQueryOn("body", "w1")
+	boosted.SetBoost(2.5)
+	match := func(text string, op query.MatchQueryOperator) query.Query {
+		m := query.NewMatchQuery(text)
+		m.SetField("body")
+		m.SetOperator(op)
+		return m
+	}
+	boostedAnd := query.NewConjunctionQuery(terms("w0", "w1"))
+	boostedAnd.SetBoost(3)
+	matchNothing := func() query.Query {
+		m := query.NewMatchQuery("")
+		m.SetField("body")
+		return m
+	}
+	// the queries for which the regular path lists the clauses in an order of its own
+	unordered := map[string]bool{"or of 12": true}
+	// the queries that match nothing, on both paths
+	matchesNothing := map[string]bool{"and with a match of nothing": true}
+	queries := []struct {
+		name string
+		q    func() query.Query
+	}{
+		{"term", func() query.Query { return termQueryOn("body", "hot") }},
+		{"boosted term", func() query.Query { return boosted }},
+		{"and", func() query.Query { return query.NewConjunctionQuery(terms("w0", "w1")) }},
+		{"and of 3", func() query.Query { return query.NewConjunctionQuery(terms("w0", "w1", "common")) }},
+		{"boosted and", func() query.Query { return boostedAnd }},
+		{"and with a match of nothing", func() query.Query {
+			return query.NewConjunctionQuery([]query.Query{matchNothing(), termQueryOn("body", "w0")})
+		}},
+		{"match and", func() query.Query { return match("w0 w1", query.MatchQueryOperatorAnd) }},
+	}
+	// the ways of finding the hits, which score through different code
+	configs := []struct {
+		name  string
+		bitmp int
+	}{
+		{"default", 16},
+		{"bitmaps", 1},
+	}
+
+	for _, model := range []string{index.DefaultScoringModel, index.BM25Scoring} {
+		for _, deletions := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/deletions=%v", model, deletions), func(t *testing.T) {
+				idx, cleanup := skipTestIndex(t, model, deletions)
+				defer cleanup()
+
+				for _, qc := range queries {
+					// the regular path's explanation of every match is the reference
+					perSegmentSearchEnabled.Store(false)
+					ref, err := idx.Search(NewSearchRequestOptions(qc.q(), 12000, 0, true))
+					perSegmentSearchEnabled.Store(true)
+					if err != nil {
+						t.Fatalf("%s: %v", qc.name, err)
+					}
+					refExpl := make(map[string]*search.Explanation, len(ref.Hits))
+					for _, h := range ref.Hits {
+						refExpl[h.ID] = h.Expl
+					}
+
+					for _, cfg := range configs {
+						restoreC := searcher.SetPerSegmentConjunctionBitmapMinCandidates(cfg.bitmp)
+						for _, size := range []int{1, 10, 30} {
+							what := fmt.Sprintf("%s/%s/size=%d", qc.name, cfg.name, size)
+							before := perSegmentSearches.Load()
+							res, err := idx.Search(NewSearchRequestOptions(qc.q(), size, 0, true))
+							if err != nil {
+								t.Fatalf("%s: %v", what, err)
+							}
+							if perSegmentSearches.Load() != before+1 {
+								t.Fatalf("%s: not served by the per segment path", what)
+							}
+							if matchesNothing[qc.name] {
+								if len(res.Hits) != 0 || len(refExpl) != 0 {
+									t.Fatalf("%s: %d hits (the regular path: %d), want none", what, len(res.Hits), len(refExpl))
+								}
+								continue
+							}
+							if len(res.Hits) == 0 {
+								t.Fatalf("%s: no hits", what)
+							}
+							for i, h := range res.Hits {
+								if h.Expl == nil {
+									t.Fatalf("%s: hit %d (%s) has no explanation", what, i, h.ID)
+								}
+								if h.Expl.Value != h.Score {
+									t.Fatalf("%s: hit %d (%s) scored %v, explained as %v", what, i, h.ID,
+										h.Score, h.Expl.Value)
+								}
+								want, ok := refExpl[h.ID]
+								if !ok {
+									t.Fatalf("%s: hit %s is not a match for the regular path", what, h.ID)
+								}
+								compareExplanationsOrdered(t, what, h.ID, h.Expl, want, !unordered[qc.name])
+							}
+						}
+						restoreC()
+					}
+				}
+			})
+		}
+	}
+}
+
 // Explaining is for the hits returned: a search that doesn't ask for it builds no
 // explanation, and one that does has them for the hits of the page and no others.
 func TestPerSegmentExplainIsForTheHitsReturned(t *testing.T) {
@@ -126,7 +243,7 @@ func TestPerSegmentExplainWithoutScoresExplainsNothing(t *testing.T) {
 	defer cleanup()
 	for _, sorted := range []bool{false, true} {
 		mkReq := func() *SearchRequest {
-			q := termQueryOn("body", "even")
+			q := query.NewConjunctionQuery([]query.Query{termQueryOn("body", "even"), termQueryOn("body", "five")})
 			r := NewSearchRequestOptions(q, 10, 2, true)
 			r.Score = ScoreNone
 			if sorted {

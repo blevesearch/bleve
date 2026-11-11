@@ -42,7 +42,13 @@ type compositeQueryCase struct {
 	q    func() query.Query
 }
 
-var compositeQueryCases = []compositeQueryCase{}
+var compositeQueryCases = []compositeQueryCase{
+	{"and of 2 terms", func() query.Query { return query.NewConjunctionQuery(terms("common", "even")) }},
+	{"and of 3 terms", func() query.Query { return query.NewConjunctionQuery(terms("even", "five", "mid")) }},
+	{"and with a rare term", func() query.Query { return query.NewConjunctionQuery(terms("common", "rare")) }},
+	{"and with a term that is nowhere", func() query.Query { return query.NewConjunctionQuery(terms("common", "nowhere")) }},
+	{"match, and", func() query.Query { return matchBody("common even five", query.MatchQueryOperatorAnd) }},
+}
 
 // compareCompositeResults is compareSearchResults for results of a search that
 // may have been pruned: then the total is a lower bound (and says so), where the

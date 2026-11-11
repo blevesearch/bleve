@@ -22,6 +22,7 @@ import (
 	"github.com/blevesearch/bleve/v2/search"
 	"github.com/blevesearch/bleve/v2/search/collector"
 	"github.com/blevesearch/bleve/v2/search/query"
+	"github.com/blevesearch/bleve/v2/search/searcher"
 	index "github.com/blevesearch/bleve_index_api"
 )
 
@@ -91,6 +92,8 @@ func TestPerSegmentSearcherIsRefusedWhenItCannotServe(t *testing.T) {
 		"a reader that isn't a per segment one": {term, plainReader{reader}, opts},
 		// term vectors need the matches' positions
 		"term vectors": {term, reader, search.SearcherOptions{IncludeTermVectors: true}},
+		"a clause with term vectors": {query.NewConjunctionQuery(terms("common", "even")), reader,
+			search.SearcherOptions{IncludeTermVectors: true}},
 		"a fuzzy match": {func() query.Query {
 			q := query.NewMatchQuery("common")
 			q.SetField("body")
@@ -262,6 +265,60 @@ func TestPerSegmentSearchThroughIndexAlias(t *testing.T) {
 		}
 		cleanup2()
 		cleanup1()
+	}
+}
+
+// A per segment searcher that can't be built closes what it had built by then: every
+// term searcher that was started is finished, whether the query was refused halfway
+// or failed, and whatever its shape.
+func TestPerSegmentSearcherBuildsThatFailCloseTheirClauses(t *testing.T) {
+	idx, cleanup := perSegmentTestIndex(t, index.DefaultScoringModel, nil)
+	defer cleanup()
+	adv, err := idx.Advanced()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := adv.Reader()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reader.Close() }()
+
+	termSearchers := func() (started, finished interface{}) {
+		stats := idx.StatsMap()["index"].(map[string]interface{})
+		return stats["term_searchers_started"], stats["term_searchers_finished"]
+	}
+	fuzzy := func() query.Query {
+		q := query.NewMatchQuery("common")
+		q.SetField("body")
+		q.SetFuzziness(1)
+		return q
+	}
+
+	orig := searcher.DisjunctionMaxClauseCount
+	searcher.DisjunctionMaxClauseCount = 2
+	defer func() { searcher.DisjunctionMaxClauseCount = orig }()
+
+	for name, q := range map[string]query.Query{
+		// the clause that is refused comes last, after the others were built
+		"an and with a fuzzy match last": query.NewConjunctionQuery([]query.Query{termQueryOn("body", "common"), termQueryOn("body", "even"), fuzzy()}),
+		// too many clauses: all of them built, then the disjunction fails
+	} {
+		before1, before2 := termSearchers()
+		ps, err := q.(query.PerSegmentQuery).PerSegmentSearcher(context.Background(), reader, NewIndexMapping(), search.SearcherOptions{})
+		if err == nil {
+			_ = ps.Close()
+			t.Errorf("%s: expected an error", name)
+		}
+		started, finished := termSearchers()
+		// the readers of the snapshot count; compare what this build changed
+		if started == before1 && finished == before2 {
+			continue // no term searcher was started
+		}
+		if toInt(started)-toInt(before1) != toInt(finished)-toInt(before2) {
+			t.Errorf("%s: %d term searchers started, %d finished", name,
+				toInt(started)-toInt(before1), toInt(finished)-toInt(before2))
+		}
 	}
 }
 

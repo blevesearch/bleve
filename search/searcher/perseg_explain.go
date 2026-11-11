@@ -15,20 +15,100 @@
 package searcher
 
 import (
+	"sort"
+
 	"github.com/blevesearch/bleve/v2/search"
 	index "github.com/blevesearch/bleve_index_api"
 )
 
 // The explanation of a match is built from the bottom: a term looks its doc up in
-// its postings and has its scorer explain the posting. See
-// search.PerSegmentSearcher.ExplainMatch.
+// its postings and has its scorer explain the posting; a composite explains each
+// of its clauses and puts them together the way it puts their scores together
+// when it scores, in the same order and with the same float32 arithmetic, so that
+// the score at its root is the score of the hit to the bit. It is the same sums,
+// done again for the few docs that were returned. See search.PerSegmentSearcher.ExplainMatch.
+
+// clausesByCount is the clauses of a composite in the order a regular searcher
+// lists them: by the number of docs the clause has, the fewest first, by the very
+// sort the regular searchers use (so that clauses of the same count end up where
+// they do there). The sums are not in this order, they are in the order of the
+// query; it is only the order of an explanation.
+type clausesByCount struct {
+	clauses []perSegChild
+	pos     []int // where each clause is in the query
+}
+
+func (c clausesByCount) Len() int { return len(c.clauses) }
+
+func (c clausesByCount) Less(i, j int) bool {
+	return regularCount(c.clauses[i]) < regularCount(c.clauses[j])
+}
+
+func (c clausesByCount) Swap(i, j int) {
+	c.clauses[i], c.clauses[j] = c.clauses[j], c.clauses[i]
+	c.pos[i], c.pos[j] = c.pos[j], c.pos[i]
+}
+
+// regularCount is the Count of the regular searcher of the clause, which is what
+// the regular searchers sort their clauses by: the worst case, the sum of the
+// counts of the clauses of a composite (a per segment conjunction reports the
+// least instead).
+func regularCount(c perSegChild) uint64 {
+	var sum uint64
+	switch s := c.(type) {
+	case *PerSegmentConjunctionSearcher:
+		for _, child := range s.children {
+			sum += regularCount(child)
+		}
+	default:
+		return c.Count()
+	}
+	return sum
+}
+
+// regularOrder is where, in the query, the clauses are, in the order the regular
+// searchers list them.
+func regularOrder(clauses []perSegChild) []int {
+	byCount := clausesByCount{clauses: append([]perSegChild(nil), clauses...), pos: make([]int, len(clauses))}
+	for i := range byCount.pos {
+		byCount.pos[i] = i
+	}
+	sort.Sort(byCount)
+	return byCount.pos
+}
+
+// explainClause explains a match of a clause of a composite, wrapped in what it
+// was wrapped in before it was unwrapped, innermost first. With build false it
+// only tells whether the doc is a match of the clause.
+func explainClause(c perSegChild, wraps []wrapKind, seg int, doc uint64, build bool) (*search.Explanation, bool, error) {
+	e, match, err := c.explain(seg, doc, build)
+	if err != nil || !match || !build {
+		return e, match, err
+	}
+	for i := len(wraps) - 1; i >= 0; i-- {
+		switch wraps[i] {
+		case wrapConjunction:
+			// the sum of one score
+			e = &search.Explanation{Value: e.Value, Message: "sum of:", Children: []*search.Explanation{e}}
+		}
+	}
+	return e, true, nil
+}
+
+// wrapsOf is what the clause i of a composite was wrapped in.
+func (b *perSegBase) wrapsOf(i int) []wrapKind {
+	if i < len(b.wraps) {
+		return b.wraps[i]
+	}
+	return nil
+}
 
 // ExplainMatch implements search.PerSegmentSearcher.
 func (s *PerSegmentTermSearcher) ExplainMatch(seg int, doc uint64) (*search.Explanation, bool, error) {
 	return s.explain(seg, doc, true)
 }
 
-// explain is ExplainMatch, or only whether the doc is a match if build is false.
+// explain implements perSegChild.
 func (s *PerSegmentTermSearcher) explain(seg int, doc uint64, build bool) (*search.Explanation, bool, error) {
 	if seg < 0 || seg >= len(s.readers) || s.readers[seg] == nil {
 		return nil, false, nil
@@ -43,4 +123,37 @@ func (s *PerSegmentTermSearcher) explain(seg int, doc uint64, build bool) (*sear
 	}
 	id := index.NewIndexInternalID(nil, doc)
 	return s.scorer.Explain(s.field, s.term, id, freq, norm), true, nil
+}
+
+// ExplainMatch implements search.PerSegmentSearcher.
+func (s *PerSegmentConjunctionSearcher) ExplainMatch(seg int, doc uint64) (*search.Explanation, bool, error) {
+	return s.explain(seg, doc, true)
+}
+
+// explain implements perSegChild. A conjunction's score is the sum of its
+// clauses' scores.
+func (s *PerSegmentConjunctionSearcher) explain(seg int, doc uint64, build bool) (*search.Explanation, bool, error) {
+	var expls []*search.Explanation
+	if build {
+		expls = make([]*search.Explanation, len(s.children))
+	}
+	var sum float32
+	for i, c := range s.children {
+		e, ok, err := explainClause(c, s.wrapsOf(i), seg, doc, build)
+		if err != nil || !ok {
+			return nil, false, err
+		}
+		if build {
+			expls[i] = e
+			sum += float32(e.Value)
+		}
+	}
+	if !build {
+		return nil, true, nil
+	}
+	children := make([]*search.Explanation, len(expls))
+	for i, pos := range regularOrder(s.children) {
+		children[i] = expls[pos]
+	}
+	return &search.Explanation{Value: float64(sum), Message: "sum of:", Children: children}, true, nil
 }

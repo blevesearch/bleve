@@ -230,18 +230,13 @@ func sortField(field string, mods ...func(*search.SortField)) *search.SortField 
 }
 
 func desc(f *search.SortField) { f.Desc = true }
-
 func missingFirst(f *search.SortField) {
 	f.Missing = search.SortFieldMissingFirst
 }
-
 func asNumber(f *search.SortField) { f.Type = search.SortFieldAsNumber }
-
-func asDate(f *search.SortField) { f.Type = search.SortFieldAsDate }
-
-func minMode(f *search.SortField) { f.Mode = search.SortFieldMin }
-
-func maxMode(f *search.SortField) { f.Mode = search.SortFieldMax }
+func asDate(f *search.SortField)   { f.Type = search.SortFieldAsDate }
+func minMode(f *search.SortField)  { f.Mode = search.SortFieldMin }
+func maxMode(f *search.SortField)  { f.Mode = search.SortFieldMax }
 
 // Hits ordered by something other than the score come out of the per segment path
 // as they do of the regular one: for sorts by numbers, strings, dates, the values
@@ -297,6 +292,9 @@ func TestPerSegmentSortedSearchMatchesRegularSearch(t *testing.T) {
 	}
 	queries := map[string]func() query.Query{
 		"term": func() query.Query { return termQueryOn("body", "common") },
+		"and": func() query.Query {
+			return query.NewConjunctionQuery([]query.Query{termQueryOn("body", "common"), termQueryOn("body", "even")})
+		},
 	}
 	pages := []struct{ size, from int }{{10, 0}, {7, 3}, {50, 120}, {5000, 0}, {20, 3000}, {0, 0}}
 
@@ -347,7 +345,7 @@ func TestPerSegmentSortedSearchExplains(t *testing.T) {
 	idx, cleanup := perSegmentSortTestIndex(t, index.BM25Scoring)
 	defer cleanup()
 	mkReq := func() *SearchRequest {
-		q := termQueryOn("body", "even")
+		q := query.NewConjunctionQuery([]query.Query{termQueryOn("body", "even"), termQueryOn("body", "five")})
 		r := NewSearchRequestOptions(q, 15, 2, true)
 		r.SortByCustom(search.SortOrder{sortField("s"), sortField("n", asNumber, desc)})
 		return r
@@ -364,7 +362,6 @@ func TestPerSegmentSortedSearchExplains(t *testing.T) {
 // ownScoreSort and ownIDSort are sorts of an application's own: by score, and by
 // document id, as far as the collector can tell (what they say they require).
 type ownScoreSort struct{ search.SortScore }
-
 type ownIDSort struct{ search.SortDocID }
 
 // ownScoreReader doesn't say it requires the score, but its value is made of the
@@ -373,16 +370,12 @@ type ownScoreReader struct{ search.SortDocID }
 
 // (Copy has to be theirs too: the one of the sort they embed makes one of that.)
 func (s *ownScoreSort) Copy() search.SearchSort { c := *s; return &c }
-
-func (s *ownIDSort) Copy() search.SearchSort { c := *s; return &c }
-
+func (s *ownIDSort) Copy() search.SearchSort    { c := *s; return &c }
 func (s *ownScoreReader) Copy() search.SearchSort {
 	c := *s
 	return &c
 }
-
 func (s *ownScoreReader) RequiresDocID() bool { return false }
-
 func (s *ownScoreReader) Value(i *search.DocumentMatch) string {
 	return fmt.Sprintf("%03d", int(i.Score))
 }

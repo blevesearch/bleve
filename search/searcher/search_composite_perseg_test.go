@@ -1,0 +1,526 @@
+//  Copyright (c) 2026 Couchbase, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// 		http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package searcher
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"testing"
+
+	"github.com/blevesearch/bleve/v2/search"
+	"github.com/blevesearch/bleve/v2/search/collector"
+	index "github.com/blevesearch/bleve_index_api"
+)
+
+// genericOnly hides the optimized path of the searcher it wraps, so that the
+// collector has to drain it match by match
+type genericOnly struct {
+	search.PerSegmentSearcher
+}
+
+// ---------------------------------------------------------------- the oracle
+
+type oracleHit struct {
+	doc   uint64 // global doc number
+	score float32
+}
+
+// compositeOracle is every match of a conjunction or disjunction of terms with
+// its score, worked out in plain code from the postings of each term alone. It
+// shares nothing with the cursors, the unions and the pruning, but the block
+// kernel that scores.
+//
+// The terms' scorers have had the query norm set, so it takes the searchers a
+// composite was built from.
+func compositeOracle(t *testing.T, terms []*PerSegmentTermSearcher, conjunction bool, min int) []oracleHit {
+	t.Helper()
+	n := len(terms)
+	type acc struct {
+		sum     float32
+		matches int
+	}
+	byDoc := map[uint64]*acc{}
+	for seg := 0; seg < n; seg++ {
+	}
+	numSegs := 0
+	for _, term := range terms {
+		numSegs = max(numSegs, len(term.Readers()))
+	}
+	for seg := 0; seg < numSegs; seg++ {
+		for _, term := range terms { // in the order of the query
+			r := term.Readers()
+			if seg >= len(r) || r[seg] == nil {
+				continue
+			}
+			offset := r[seg].Offset()
+			for _, p := range postingsOf(t, term, seg) {
+				a := byDoc[offset+uint64(p.doc)]
+				if a == nil {
+					a = &acc{}
+					byDoc[offset+uint64(p.doc)] = a
+				}
+				a.sum += p.score
+				a.matches++
+			}
+		}
+	}
+	var rv []oracleHit
+	for doc, a := range byDoc {
+		if conjunction {
+			if a.matches != n {
+				continue
+			}
+			rv = append(rv, oracleHit{doc, a.sum})
+		} else {
+			if a.matches < max(min, 1) {
+				continue
+			}
+			rv = append(rv, oracleHit{doc, a.sum * (float32(a.matches) / float32(n))})
+		}
+	}
+	return rv
+}
+
+// best orders hits as the collector does: by score, ties to the lower doc
+func best(hits []oracleHit, from, size int) []oracleHit {
+	sorted := append([]oracleHit(nil), hits...)
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].score != sorted[j].score {
+			return sorted[i].score > sorted[j].score
+		}
+		return sorted[i].doc < sorted[j].doc
+	})
+	if from >= len(sorted) {
+		return nil
+	}
+	sorted = sorted[from:]
+	if len(sorted) > size {
+		sorted = sorted[:size]
+	}
+	return sorted
+}
+
+func inDocOrder(hits []oracleHit, from, size int) []oracleHit {
+	sorted := append([]oracleHit(nil), hits...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].doc < sorted[j].doc })
+	if from >= len(sorted) {
+		return nil
+	}
+	sorted = sorted[from:]
+	if len(sorted) > size {
+		sorted = sorted[:size]
+	}
+	return sorted
+}
+
+// ---------------------------------------------------------------- the checks
+
+type compositeBuilder func(fx *perSegFixture, terms []string, scored bool, model string) (
+	composite search.PerSegmentSearcher, termSearchers []*PerSegmentTermSearcher)
+
+func conjunctionBuilder() compositeBuilder {
+	return func(fx *perSegFixture, terms []string, scored bool, model string) (search.PerSegmentSearcher, []*PerSegmentTermSearcher) {
+		var ts []*PerSegmentTermSearcher
+		var qs []search.PerSegmentSearcher
+		for _, term := range terms {
+			s := fx.termSearcher(term, scored, model)
+			ts = append(ts, s)
+			qs = append(qs, s)
+		}
+		opts := search.SearcherOptions{}
+		if !scored {
+			opts.Score = "none"
+		}
+		return fx.conjunction(qs, opts), ts
+	}
+}
+
+func collect(t *testing.T, s search.PerSegmentSearcher, fx *perSegFixture, size, from int) *collector.PerSegmentTopNCollector {
+	t.Helper()
+	c := collector.NewPerSegmentTopNCollector(size, from)
+	// the searcher fills the collector, which then makes the hits
+	if err := search.CollectPerSegment(context.Background(), s, c, 0, collector.CheckDoneEvery); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Finish(context.Background(), s, fx.reader); err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Close()
+	return c
+}
+
+func checkHits(t *testing.T, what string, c *collector.PerSegmentTopNCollector, want []oracleHit, checkScores bool) {
+	t.Helper()
+	got := c.Results()
+	if len(got) != len(want) {
+		t.Fatalf("%s: %d hits, want %d", what, len(got), len(want))
+	}
+	for i := range want {
+		if got[i].IndexInternalID.Value() != want[i].doc {
+			t.Fatalf("%s: hit %d is doc %d, want %d (score %v, want %v)", what, i,
+				got[i].IndexInternalID.Value(), want[i].doc, got[i].Score, want[i].score)
+		}
+		if checkScores && got[i].Score != float64(want[i].score) {
+			t.Fatalf("%s: hit %d (doc %d) scores %v, want %v", what, i, want[i].doc, got[i].Score, want[i].score)
+		}
+	}
+}
+
+var compositeTermSets = [][]string{
+	{"alpha", "bravo"},
+	{"bravo", "charlie"},
+	{"alpha", "foxtrot"},
+	{"charlie", "delta", "echo"},
+	{"alpha", "bravo", "charlie", "delta"},
+	{"echo", "foxtrot"},
+	{"alpha", "zulu"}, // zulu is nowhere
+	{"bravo", "delta", "echo", "foxtrot", "zulu"},
+	{"alpha", "bravo", "charlie", "delta", "echo", "foxtrot"},
+	{"delta"},
+}
+
+var compositeSizes = []struct{ size, from int }{{1, 0}, {5, 0}, {10, 3}, {100, 0}, {2000, 0}, {0, 0}}
+
+// runCompositeChecks checks a composite, in every mode, against the oracle.
+func runCompositeChecks(t *testing.T, builder compositeBuilder, conjunction bool, min int) {
+	prunedSomewhere := false
+	for _, regime := range []struct{ deleteEvery, outlierOneIn int }{
+		{0, 40},  // outliers everywhere: blocks all look alike
+		{9, 40},  // and deletions
+		{0, 900}, // rare outliers: the blocks are unlike
+		{5, 900},
+	} {
+		deleteEvery := regime.deleteEvery
+		fx := newPerSegFixture(t, perSegFixtureOpts{segments: 4, docsPerSeg: 1500, deleteEvery: deleteEvery,
+			seed: 13, outlierOneIn: regime.outlierOneIn})
+		for _, model := range []string{index.DefaultScoringModel, index.BM25Scoring} {
+			for _, terms := range compositeTermSets {
+				if conjunction && len(terms) < 2 {
+					continue
+				}
+				// the oracle: from the terms of a composite of its own, as the query
+				// norm is set by building one
+				oc, ots := builder(fx, terms, true, model)
+				_ = oc
+				oracle := compositeOracle(t, ots, conjunction, min)
+				for _, ot := range ots {
+					_ = ot.Close()
+				}
+
+				for _, sz := range compositeSizes {
+					what := fmt.Sprintf("deleted=%d %s %v min=%d size=%d from=%d", deleteEvery, model, terms, min, sz.size, sz.from)
+
+					// with scores
+					opt, _ := builder(fx, terms, true, model)
+					co := collect(t, opt, fx, sz.size, sz.from)
+					gen, _ := builder(fx, terms, true, model)
+					cg := collect(t, genericOnly{gen}, fx, sz.size, sz.from)
+
+					want := best(oracle, sz.from, sz.size)
+					checkHits(t, what+" (generic)", cg, want, true)
+					checkHits(t, what+" (optimized)", co, want, true)
+					if cg.Total() != uint64(len(oracle)) || cg.EarlyStopped() {
+						t.Fatalf("%s (generic): total %d (pruned: %v), want %d", what, cg.Total(), cg.EarlyStopped(), len(oracle))
+					}
+					if co.EarlyStopped() {
+						prunedSomewhere = true
+						if co.Total() > uint64(len(oracle)) {
+							t.Fatalf("%s: pruned total %d above the real %d", what, co.Total(), len(oracle))
+						}
+					} else if co.Total() != uint64(len(oracle)) {
+						t.Fatalf("%s: total %d, want %d", what, co.Total(), len(oracle))
+					}
+					if sz.size == 0 && co.EarlyStopped() {
+						t.Fatalf("%s: a count query can't be pruned", what)
+					}
+					var oracleMax float32
+					for _, h := range oracle {
+						oracleMax = max(oracleMax, h.score)
+					}
+					if sz.size > 0 && len(want) > 0 && (co.MaxScore() != float64(oracleMax) || cg.MaxScore() != float64(oracleMax)) {
+						t.Fatalf("%s: max score %v / %v, want %v", what, co.MaxScore(), cg.MaxScore(), oracleMax)
+					}
+
+					// without scores: the first ones in doc order, and the exact total
+					uopt, _ := builder(fx, terms, false, model)
+					uo := collect(t, uopt, fx, sz.size, sz.from)
+					ugen, _ := builder(fx, terms, false, model)
+					ug := collect(t, genericOnly{ugen}, fx, sz.size, sz.from)
+					wantUnscored := inDocOrder(oracle, sz.from, sz.size)
+					checkHits(t, what+" (unscored optimized)", uo, wantUnscored, false)
+					checkHits(t, what+" (unscored generic)", ug, wantUnscored, false)
+					// the generic path counts every match
+					if ug.Total() != uint64(len(oracle)) || ug.EarlyStopped() {
+						t.Fatalf("%s (unscored generic): total %d, want the exact %d", what, ug.Total(), len(oracle))
+					}
+					// the optimized one stops once it has the hits wanted, unless it
+					// is a count; the total says if it is a lower bound
+					switch {
+					case sz.size == 0:
+						if uo.Total() != uint64(len(oracle)) || uo.EarlyStopped() {
+							t.Fatalf("%s (unscored): a count has to be exact, got %d (lower bound: %v), want %d",
+								what, uo.Total(), uo.EarlyStopped(), len(oracle))
+						}
+					case uo.EarlyStopped():
+						if uo.Total() > uint64(len(oracle)) || uo.Total() < uint64(minOf(len(oracle), sz.size+sz.from)) {
+							t.Fatalf("%s (unscored): lower bound %d out of [%d, %d]", what, uo.Total(),
+								minOf(len(oracle), sz.size+sz.from), len(oracle))
+						}
+					default:
+						if uo.Total() != uint64(len(oracle)) {
+							t.Fatalf("%s (unscored): total %d claimed exact, want %d", what, uo.Total(), len(oracle))
+						}
+					}
+				}
+			}
+		}
+	}
+	if !prunedSomewhere {
+		t.Fatal("the optimized path never pruned anything: the test doesn't exercise it")
+	}
+}
+
+func testPerSegmentConjunctionMatchesOracle(t *testing.T) {
+	runCompositeChecks(t, conjunctionBuilder(), true, 0)
+}
+
+func testPerSegmentConjunctionWindowStress(t *testing.T) {
+	sets := [][]string{
+		{"alpha", "bravo"}, {"alpha", "charlie"}, {"bravo", "charlie"}, {"alpha", "delta"},
+		{"bravo", "delta"}, {"charlie", "delta"}, {"alpha", "bravo", "charlie"},
+		{"alpha", "bravo", "delta"}, {"alpha", "charlie", "delta"}, {"bravo", "charlie", "delta"},
+		{"alpha", "bravo", "charlie", "delta"},
+		// a rare leader, whose one block spans many blocks of the other terms
+		{"alpha", "echo"}, {"bravo", "echo"}, {"alpha", "foxtrot"}, {"charlie", "echo"},
+		{"alpha", "bravo", "echo"}, {"alpha", "echo", "foxtrot"}, {"bravo", "delta", "echo"},
+	}
+	pruned := 0
+	for _, regime := range []struct {
+		outlierOneIn, deleteEvery int
+		seed                      int64
+	}{{150, 0, 31}, {400, 7, 32}, {1500, 0, 33}, {6000, 5, 34}} {
+		// the last two have segments of more than a window of docs
+		docsPerSeg := 3000
+		if regime.seed >= 33 {
+			docsPerSeg = 9000
+		}
+		fx := newPerSegFixture(t, perSegFixtureOpts{segments: 3, docsPerSeg: docsPerSeg,
+			deleteEvery: regime.deleteEvery, seed: regime.seed, outlierOneIn: regime.outlierOneIn})
+		for _, model := range []string{index.DefaultScoringModel, index.BM25Scoring} {
+			for _, terms := range sets {
+				_, ots := conjunctionBuilder()(fx, terms, true, model)
+				oracle := compositeOracle(t, ots, true, 1)
+				for _, ot := range ots {
+					_ = ot.Close()
+				}
+				for _, sz := range []struct{ size, from int }{{1, 0}, {2, 0}, {3, 1}, {5, 0}, {1, 2}} {
+					s, _ := conjunctionBuilder()(fx, terms, true, model)
+					c := collect(t, s, fx, sz.size, sz.from)
+					what := fmt.Sprintf("outlier=%d deleted=%d %s %v %+v", regime.outlierOneIn, regime.deleteEvery, model, terms, sz)
+					checkHits(t, what, c, best(oracle, sz.from, sz.size), true)
+					if c.EarlyStopped() {
+						pruned++
+					}
+				}
+			}
+		}
+	}
+	t.Logf("pruned searches: %d", pruned)
+	if pruned == 0 {
+		t.Fatal("pruning never kicked in")
+	}
+}
+
+func repeatToken(tok string, n int) []string {
+	rv := make([]string, n)
+	for i := range rv {
+		rv[i] = tok
+	}
+	return rv
+}
+
+// A planted layout, which a conjunction's windows have to get right: the best
+// doc is the one place where a common term is hot, deep inside a segment, while
+// the rare term that leads has a single block that spans the whole segment, and
+// an earlier segment has already set a threshold that the blocks at the start
+// of the common term can't beat. A window that took its bounds from the first
+// block of a common term alone would skip the best doc.
+func TestPerSegmentConjunctionPlantedOutlier(t *testing.T) {
+	forEachConjunctionAlgo(t, testPerSegmentConjunctionPlantedOutlier)
+}
+
+func testPerSegmentConjunctionPlantedOutlier(t *testing.T) {
+	const plantedAt = 1500
+	tokens := func(seg, i int) []string {
+		toks := []string{"cc", "yy"} // in every doc
+		switch {
+		case seg == 0 && i == 0:
+			// a decent hit, to set the threshold
+			toks = append(append(toks, repeatToken("zz", 3)...), repeatToken("cc", 5)...)
+			toks = append(toks, repeatToken("yy", 5)...)
+		case seg == 0 && i%30 == 0:
+			toks = append(toks, "zz")
+		case seg == 1 && i == plantedAt:
+			toks = append(toks, "zz")
+			toks = append(toks, repeatToken("cc", 250)...)
+		case seg == 1 && i%100 == 7:
+			toks = append(toks, "zz")
+		}
+		return toks
+	}
+
+	for attempt := int64(0); attempt < 12; attempt++ {
+		fx := newPerSegFixture(t, perSegFixtureOpts{segments: 2, docsPerSeg: 3000, seed: attempt, docTokens: tokens})
+		for _, model := range []string{index.DefaultScoringModel, index.BM25Scoring} {
+			terms := []string{"zz", "cc", "yy"}
+			_, ots := conjunctionBuilder()(fx, terms, true, model)
+			oracle := compositeOracle(t, ots, true, 1)
+			for _, ot := range ots {
+				_ = ot.Close()
+			}
+			for _, sz := range []struct{ size, from int }{{1, 0}, {2, 0}, {3, 0}} {
+				s, _ := conjunctionBuilder()(fx, terms, true, model)
+				c := collect(t, s, fx, sz.size, sz.from)
+				checkHits(t, fmt.Sprintf("planted attempt=%d %s %+v", attempt, model, sz), c, best(oracle, sz.from, sz.size), true)
+			}
+		}
+	}
+}
+
+func minOf(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// totalsSink is a collector that only keeps the totals of the segments
+type totalsSink struct {
+	heap   *search.PerSegmentHeap
+	totals map[int]uint64
+}
+
+func newTotalsSink() *totalsSink {
+	return &totalsSink{heap: search.NewPerSegmentHeap(0), totals: map[int]uint64{}}
+}
+
+func (s *totalsSink) Limit() int { return 0 }
+
+func (s *totalsSink) Heap(int) *search.PerSegmentHeap { return s.heap }
+
+func (s *totalsSink) Threshold() (float32, bool) { return 0, true }
+
+func (s *totalsSink) AddTotal(seg int, n uint64) { s.totals[seg] += n }
+
+func (s *totalsSink) ObserveMaxScore(float32) {}
+
+func (s *totalsSink) MarkPruned() {}
+
+func (s *totalsSink) total(seg int) uint64 { return s.totals[seg] }
+
+func (s *totalsSink) reset() { s.totals = map[int]uint64{} }
+
+// The two ways a conjunction is counted, tantivy's dense windows of bitmasks and
+// its sparse walk, each forced on its own, against the intersection of the
+// terms' postings done in plain code: they have to agree, whatever the density
+// of the terms and however the windows fall.
+func TestPerSegmentConjunctionCountStrategies(t *testing.T) {
+	sets := [][]string{
+		{"alpha", "bravo"}, {"alpha", "bravo", "charlie"}, {"bravo", "charlie"}, {"charlie", "delta"},
+		{"alpha", "delta"}, {"bravo", "delta", "echo"}, {"alpha", "echo"}, {"alpha", "bravo", "charlie", "delta"},
+		{"delta", "echo", "foxtrot"}, {"alpha", "foxtrot"}, {"charlie", "delta", "echo", "foxtrot"},
+	}
+	for _, deleteEvery := range []int{0, 5} {
+		fx := newPerSegFixture(t, perSegFixtureOpts{segments: 3, docsPerSeg: 4000, deleteEvery: deleteEvery, seed: 77})
+		for _, terms := range sets {
+			// what each segment should have, from the postings
+			_, ots := conjunctionBuilder()(fx, terms, false, index.DefaultScoringModel)
+			want := map[int]uint64{}
+			for seg := 0; seg < len(ots[0].Readers()); seg++ {
+				var common map[uint32]bool
+				ok := true
+				for _, ot := range ots {
+					if ot.Readers()[seg] == nil {
+						ok = false
+						break
+					}
+					docs := map[uint32]bool{}
+					for _, p := range postingsOf(t, ot, seg) {
+						docs[p.doc] = true
+					}
+					if common == nil {
+						common = docs
+						continue
+					}
+					for d := range common {
+						if !docs[d] {
+							delete(common, d)
+						}
+					}
+				}
+				if ok {
+					want[seg] = uint64(len(common))
+				}
+			}
+
+			for name, count := range map[string]func(*PerSegmentConjunctionSearcher, context.Context, search.PerSegmentCollector, int, []*termCursor) error{
+				"sparse": (*PerSegmentConjunctionSearcher).countSparse,
+				"dense": func(s *PerSegmentConjunctionSearcher, ctx context.Context, coll search.PerSegmentCollector, seg int, curs []*termCursor) error {
+					order := append([]*termCursor(nil), curs...)
+					sort.Slice(order, func(i, j int) bool { return order[i].cost < order[j].cost })
+					return s.countDense(ctx, coll, seg, order)
+				},
+				"chosen": (*PerSegmentConjunctionSearcher).countSegment,
+			} {
+				cs, cts := conjunctionBuilder()(fx, terms, false, index.DefaultScoringModel)
+				conj := cs.(*PerSegmentConjunctionSearcher)
+				coll := newTotalsSink()
+				for seg := 0; seg < len(cts[0].Readers()); seg++ {
+					var curs []*termCursor
+					for idx, ct := range cts {
+						if ct.Readers()[seg] == nil {
+							curs = nil
+							break
+						}
+						curs = append(curs, newTermCursor(idx, ct.Readers()[seg], ct.Scorer(), false))
+					}
+					if curs == nil {
+						continue
+					}
+					if err := count(conj, context.Background(), coll, seg, curs); err != nil {
+						t.Fatal(err)
+					}
+					if coll.total(seg) != want[seg] {
+						t.Fatalf("deleted=%d %v seg %d: %s counts %d, want %d", deleteEvery, terms, seg, name, coll.total(seg), want[seg])
+					}
+				}
+				coll.reset()
+			}
+		}
+	}
+}
+
+// forEachConjunctionAlgo runs the test with each of the algorithms of an AND of
+// terms forced: by windows, by the leader's candidates, and by what fits best.
+func forEachConjunctionAlgo(t *testing.T, f func(t *testing.T)) {
+	for _, algo := range []string{"window", "candidate", "auto"} {
+		t.Run(algo, func(t *testing.T) {
+			restore := SetPerSegmentConjunctionAlgo(algo, 0)
+			defer restore()
+			f(t)
+		})
+	}
+}

@@ -42,6 +42,7 @@ var (
 	_ PerSegmentQuery = (*TermQuery)(nil)
 	_ PerSegmentQuery = (*BoolFieldQuery)(nil)
 	_ PerSegmentQuery = (*MatchQuery)(nil)
+	_ PerSegmentQuery = (*ConjunctionQuery)(nil)
 	_ PerSegmentQuery = (*QueryStringQuery)(nil)
 )
 
@@ -54,6 +55,16 @@ func perSegmentSearcherOf(ctx context.Context, q Query, i index.IndexReader, m m
 		return nil, search.ErrPerSegmentUnsupported
 	}
 	return pq.PerSegmentSearcher(ctx, i, m, options)
+}
+
+// closePerSegmentSearchers closes the searchers a query built, when it can't
+// go on to make the searcher of its own.
+func closePerSegmentSearchers(ss []search.PerSegmentSearcher) {
+	for _, s := range ss {
+		if s != nil {
+			_ = s.Close()
+		}
+	}
 }
 
 // PerSegmentSearcher implements PerSegmentQuery.
@@ -112,17 +123,54 @@ func (q *MatchQuery) PerSegmentSearcher(ctx context.Context, i index.IndexReader
 	}
 
 	switch q.Operator {
-	case MatchQueryOperatorOr, MatchQueryOperatorAnd:
-		// a disjunction or conjunction of one term is the term, but for the
-		// wrappers an explanation shows; those of more terms are not served yet
+	case MatchQueryOperatorOr:
+		// a disjunction of one term is the term, but for the wrappers an
+		// explanation shows; the other disjunctions are not served yet
 		if len(tqs) == 1 && !options.Explain {
 			return perSegmentSearcherOf(ctx, tqs[0], i, m, options)
 		}
 		return nil, search.ErrPerSegmentUnsupported
 
+	case MatchQueryOperatorAnd:
+		mustQuery := NewConjunctionQuery(tqs)
+		mustQuery.SetBoost(q.BoostVal.Value())
+		return mustQuery.PerSegmentSearcher(ctx, i, m, options)
+
 	default:
 		return nil, fmt.Errorf("unhandled operator %d", q.Operator)
 	}
+}
+
+// PerSegmentSearcher implements PerSegmentQuery. In nested mode the conjunction
+// is of another kind, which is not served.
+func (q *ConjunctionQuery) PerSegmentSearcher(ctx context.Context, i index.IndexReader, m mapping.IndexMapping,
+	options search.SearcherOptions) (search.PerSegmentSearcher, error) {
+	if nested, _ := ctx.Value(search.NestedSearchKey).(bool); nested {
+		return nil, search.ErrPerSegmentUnsupported
+	}
+	ss := make([]search.PerSegmentSearcher, 0, len(q.Conjuncts))
+	for _, conjunct := range q.Conjuncts {
+		sr, err := perSegmentSearcherOf(ctx, conjunct, i, m, options)
+		if err != nil {
+			closePerSegmentSearchers(ss)
+			return nil, err
+		}
+		if _, ok := sr.(*searcher.PerSegmentMatchNoneSearcher); ok && q.queryStringMode {
+			// in query string mode, skip match none
+			continue
+		}
+		ss = append(ss, sr)
+	}
+
+	if len(ss) < 1 {
+		return searcher.NewPerSegmentMatchNoneSearcher(), nil
+	}
+	rv, err := searcher.NewPerSegmentConjunctionSearcher(ss, options)
+	if err != nil {
+		closePerSegmentSearchers(ss)
+		return nil, err
+	}
+	return rv, nil
 }
 
 // PerSegmentSearcher implements PerSegmentQuery: the string is parsed into the

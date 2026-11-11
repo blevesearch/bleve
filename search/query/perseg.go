@@ -15,8 +15,9 @@
 package query
 
 // SupportsPerSegment reports whether the query is of a shape whose searchers
-// can be per segment searchers (see PerSegmentQuery): a term, a boolean field, a
-// match, and a query string that is made of these.
+// can be per segment searchers (see PerSegmentQuery): a term, a
+// boolean field, a match of terms, a query string that is made of these, and
+// conjunctions of these.
 //
 // It says nothing of the rest of the request, nor of the index.
 func SupportsPerSegment(q Query) bool {
@@ -30,6 +31,20 @@ func SupportsPerSegment(q Query) bool {
 	case *MatchQuery:
 		// a fuzzy match is made of fuzzy queries, not terms
 		return q.Fuzziness == 0 && !q.autoFuzzy
+	case *ConjunctionQuery:
+		return allSupportPerSegment(q.Conjuncts)
 	}
 	return false
+}
+
+func allSupportPerSegment(qs []Query) bool {
+	if len(qs) == 0 {
+		return false
+	}
+	for _, q := range qs {
+		if !SupportsPerSegment(q) {
+			return false
+		}
+	}
+	return true
 }

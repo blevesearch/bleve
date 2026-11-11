@@ -15,6 +15,7 @@
 package bleve
 
 import (
+	"github.com/blevesearch/bleve/v2/search/searcher"
 	"math/rand"
 	"os"
 	"runtime/pprof"
@@ -110,6 +111,7 @@ func BenchmarkSearchAllocs(b *testing.B) {
 		size int
 	}{
 		{"term", func() query.Query { return term("mk10") }, 10},
+		{"and", func() query.Query { return query.NewConjunctionQuery([]query.Query{term("mk50"), term("mk10")}) }, 10},
 		{"or", func() query.Query {
 			return query.NewDisjunctionQuery([]query.Query{term("mk10"), term("mk1"), term("mk01")})
 		}, 10},
@@ -151,6 +153,10 @@ func BenchmarkSearchAllocs(b *testing.B) {
 //	    -benchtime 20s -cpuprofile cpu.out
 func BenchmarkSearchCPU(b *testing.B) {
 	shape := os.Getenv("PERSEG_SHAPE")
+	// PERSEG_CONJ_MINCAND=n sets how many candidates a window of an AND needs to
+	// be done on bitmaps (a huge number turns that off)
+	restoreConj := searcher.SetPerSegmentConjunctionBitmapMinCandidates(envInt("PERSEG_CONJ_MINCAND", 16))
+	defer restoreConj()
 	if shape == "" {
 		b.Skip("set PERSEG_SHAPE")
 	}

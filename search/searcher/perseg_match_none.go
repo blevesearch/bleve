@@ -29,11 +29,14 @@ func init() {
 }
 
 // PerSegmentMatchNoneSearcher is the per segment searcher of a query that matches
-// nothing: a match of a text that analyzes to no tokens, say, as the regular
-// searchers have MatchNoneSearcher for.
+// nothing: a match of a text that analyzes to no tokens, say. It can be a clause
+// of a composite, which is what it is for; the queries that build the searchers
+// of the composites leave it out or give a composite of nothing but it, like the
+// regular searchers do for MatchNoneSearcher.
 type PerSegmentMatchNoneSearcher struct{}
 
 var _ search.PerSegmentSearcher = (*PerSegmentMatchNoneSearcher)(nil)
+var _ perSegChild = (*PerSegmentMatchNoneSearcher)(nil)
 
 // NewPerSegmentMatchNoneSearcher returns a searcher that has no matches.
 func NewPerSegmentMatchNoneSearcher() *PerSegmentMatchNoneSearcher {
@@ -59,8 +62,29 @@ func (s *PerSegmentMatchNoneSearcher) Size() int {
 	return reflectStaticSizePerSegmentMatchNoneSearcher + size.SizeOfPtr
 }
 
+// segCursor implements perSegChild.
+func (s *PerSegmentMatchNoneSearcher) segCursor(seg int, scored bool) (docCursor, bool) {
+	return nil, false
+}
+
+// segCursorSeeked implements perSegChild.
+func (s *PerSegmentMatchNoneSearcher) segCursorSeeked(seg int, scored bool, seeks uint64) (docCursor, bool) {
+	return nil, false
+}
+
+// segCost implements perSegChild.
+func (s *PerSegmentMatchNoneSearcher) segCost(seg int) uint64 { return 0 }
+
+// numSegments implements perSegChild.
+func (s *PerSegmentMatchNoneSearcher) numSegments() int { return 0 }
+
 // ExplainMatch implements search.PerSegmentSearcher: a searcher of no matches has
 // none to explain.
 func (s *PerSegmentMatchNoneSearcher) ExplainMatch(seg int, doc uint64) (*search.Explanation, bool, error) {
+	return nil, false, nil
+}
+
+// explain implements perSegChild.
+func (s *PerSegmentMatchNoneSearcher) explain(seg int, doc uint64, build bool) (*search.Explanation, bool, error) {
 	return nil, false, nil
 }

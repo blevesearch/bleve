@@ -112,6 +112,7 @@ func BenchmarkSortedSearch(b *testing.B) {
 		{"term10pct", term("mk10")},
 		{"term50pct", term("mk50")},
 		{"or", query.NewDisjunctionQuery([]query.Query{term("mk10"), term("mk1"), term("mk01")})},
+		{"and", query.NewConjunctionQuery([]query.Query{term("mk50"), term("mk10")})},
 	}
 	sorts := []struct {
 		name string
