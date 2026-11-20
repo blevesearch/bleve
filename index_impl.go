@@ -571,25 +571,26 @@ func init() {
 // memNeededForSearch is a helper function that returns an estimate of RAM
 // needed to execute a search request.
 func memNeededForSearch(req *SearchRequest,
-	searcher search.Searcher,
-	topnCollector *collector.TopNCollector,
+	searcherSize int,
+	matchPoolSize int,
+	collectorSize int,
 ) uint64 {
 	backingSize := req.Size + req.From + 1
 	if req.Size+req.From > collector.PreAllocSizeSkipCap {
 		backingSize = collector.PreAllocSizeSkipCap + 1
 	}
-	numDocMatches := backingSize + searcher.DocumentMatchPoolSize()
+	numDocMatches := backingSize + matchPoolSize
 
 	estimate := 0
 
 	// overhead, size in bytes from collector
-	estimate += topnCollector.Size()
+	estimate += collectorSize
 
 	// pre-allocing DocumentMatchPool
 	estimate += searchContextEmptySize + numDocMatches*documentMatchEmptySize
 
 	// searcher overhead
-	estimate += searcher.Size()
+	estimate += searcherSize
 
 	// overhead from results, lowestMatchOutsideResults
 	estimate += (numDocMatches + 1) * documentMatchEmptySize
@@ -815,24 +816,6 @@ func (i *indexImpl) SearchInContext(ctx context.Context, req *SearchRequest) (sr
 		req.SearchBefore = nil
 	}
 
-	coll, err := i.buildTopNCollector(ctx, req, indexReader)
-	if err != nil {
-		return nil, err
-	}
-
-	// score="none" + Size means "return any Size+From matching docs", so the
-	// collector may stop scanning early — provided nothing below depends on
-	// unseen matches (facets, KNN, pagination cursor, nested rollup, field sort).
-	if req.Score == ScoreNone && req.Size > 0 &&
-		len(req.Facets) == 0 &&
-		!requestHasKNN(req) &&
-		req.SearchAfter == nil && !reverseQueryExecution &&
-		len(req.Sort) == 1 && req.Sort[0].RequiresScoring() {
-		if nestedMode, ok := ctx.Value(search.NestedSearchKey).(bool); !ok || !nestedMode {
-			coll.SetEarlyStop(req.Size + req.From)
-		}
-	}
-
 	var knnHits []*search.DocumentMatch
 	var skipKNNCollector bool
 
@@ -902,12 +885,6 @@ func (i *indexImpl) SearchInContext(ctx context.Context, req *SearchRequest) (sr
 		}
 	}
 
-	// if score fusion, no faceting for knn hits is done
-	// hence we can skip setting the knn hits in the collector
-	if !contextScoreFusionKeyExists {
-		setKnnHitsInCollector(knnHits, coll)
-	}
-
 	if fts != nil {
 		if is, ok := indexReader.(*scorch.IndexSnapshot); ok {
 			is.UpdateSynonymSearchCount(1)
@@ -921,19 +898,90 @@ func (i *indexImpl) SearchInContext(ctx context.Context, req *SearchRequest) (sr
 		ctx = context.WithValue(ctx, search.BM25StatsKey, bm25Stats)
 	}
 
-	searcher, err := req.Query.Searcher(ctx, indexReader, i.m, search.SearcherOptions{
+	searcherOptions := search.SearcherOptions{
 		Explain:            req.Explain,
 		IncludeTermVectors: req.IncludeLocations || req.Highlight != nil,
 		Score:              req.Score,
-	})
-	if err != nil {
-		return nil, err
 	}
-	defer func() {
-		if serr := searcher.Close(); err == nil && serr != nil {
-			err = serr
+
+	// A request that the per segment path serves, of a query and an index that it
+	// serves, is searched by a searcher of its own (which is not a Searcher) and its
+	// own collector; any other by the regular searcher and the TopN collector.
+	var psSearcher search.PerSegmentSearcher
+	if perSegmentSearchEligible(ctx, req, fts, contextScoreFusionKeyExists || rescorer != nil) {
+		psSearcher, err = perSegmentSearcherFor(ctx, req, indexReader, i.m, searcherOptions)
+		if err != nil {
+			return nil, err
 		}
-	}()
+	}
+	var searcher search.Searcher
+	if psSearcher != nil {
+		defer func() {
+			if serr := psSearcher.Close(); err == nil && serr != nil {
+				err = serr
+			}
+		}()
+	} else {
+		searcher, err = req.Query.Searcher(ctx, indexReader, i.m, searcherOptions)
+		if err != nil {
+			return nil, err
+		}
+		defer func() {
+			if serr := searcher.Close(); err == nil && serr != nil {
+				err = serr
+			}
+		}()
+	}
+
+	// The regular collector drives the search: it asks the searcher for its matches.
+	// The per segment path has two collectors. The one that serves descending score
+	// is passive: the searcher drives, and puts what it finds in it (see
+	// search.PerSegmentCollector). The one that serves every other order, and
+	// facets, needs every match, and drives: it pulls them from the searcher.
+	var coll *collector.TopNCollector
+	var psColl *collector.PerSegmentTopNCollector
+	var psSortedColl *collector.PerSegmentSortedCollector
+	if psSearcher != nil {
+		// scores that were asked not to be computed have no explanation to give
+		explain := req.Explain && req.Score != ScoreNone
+		if perSegmentCollectorPrunes(req) {
+			psColl = collector.NewPerSegmentTopNCollector(req.Size, req.From)
+			psColl.SetExplain(explain)
+		} else {
+			// the sorts hold the values of the doc they're asked about: the
+			// collector gets its own, not the request's
+			psSortedColl = collector.NewPerSegmentSortedCollector(req.Size, req.From, req.Sort.Copy())
+			psSortedColl.SetExplain(explain)
+			if req.SearchAfter != nil {
+				psSortedColl.SetSearchAfter(req.SearchAfter)
+			}
+		}
+	} else {
+		topNCollectorsBuilt.Add(1)
+		coll, err = i.buildTopNCollector(ctx, req, indexReader)
+		if err != nil {
+			return nil, err
+		}
+
+		// score="none" + Size means "return any Size+From matching docs", so the
+		// collector may stop scanning early — provided nothing below depends on
+		// unseen matches (facets, KNN, pagination cursor, nested rollup, field sort).
+		if req.Score == ScoreNone && req.Size > 0 &&
+			len(req.Facets) == 0 &&
+			!requestHasKNN(req) &&
+			req.SearchAfter == nil && !reverseQueryExecution &&
+			len(req.Sort) == 1 && req.Sort[0].RequiresScoring() {
+			if nestedMode, ok := ctx.Value(search.NestedSearchKey).(bool); !ok || !nestedMode {
+				coll.SetEarlyStop(req.Size + req.From)
+			}
+		}
+
+		// if score fusion, no faceting for knn hits is done
+		// hence we can skip setting the knn hits in the collector
+		if !contextScoreFusionKeyExists {
+			setKnnHitsInCollector(knnHits, coll)
+		}
+	}
 
 	if req.Facets != nil {
 		facetsBuilder := search.NewFacetsBuilder(indexReader)
@@ -993,10 +1041,24 @@ func (i *indexImpl) SearchInContext(ctx context.Context, req *SearchRequest) (sr
 				facetsBuilder.Add(facetName, facetBuilder)
 			}
 		}
-		coll.SetFacetsBuilder(facetsBuilder)
+		if coll != nil {
+			coll.SetFacetsBuilder(facetsBuilder)
+		} else {
+			// a request with facets is given the per segment collector that counts them
+			psSortedColl.SetFacetsBuilder(facetsBuilder)
+		}
 	}
 
-	memNeeded := memNeededForSearch(req, searcher, coll)
+	var memNeeded uint64
+	switch {
+	case coll != nil:
+		memNeeded = memNeededForSearch(req, searcher.Size(), searcher.DocumentMatchPoolSize(), coll.Size())
+	case psColl != nil:
+		// a per segment search has no pool of DocumentMatches
+		memNeeded = memNeededForSearch(req, psSearcher.Size(), 0, psColl.Size())
+	default:
+		memNeeded = memNeededForSearch(req, psSearcher.Size(), 0, psSortedColl.Size())
+	}
 	if cb := ctx.Value(SearchQueryStartCallbackKey); cb != nil {
 		if cbF, ok := cb.(SearchQueryStartCallbackFn); ok {
 			err = cbF(memNeeded)
@@ -1014,12 +1076,39 @@ func (i *indexImpl) SearchInContext(ctx context.Context, req *SearchRequest) (sr
 		}
 	}
 
-	err = coll.Collect(ctx, searcher, indexReader)
+	var (
+		hits         search.DocumentMatchCollection
+		total        uint64
+		maxScore     float64
+		earlyStopped bool
+		facetResults search.FacetResults
+	)
+	switch {
+	case coll != nil:
+		err = coll.Collect(ctx, searcher, indexReader)
+		if err == nil {
+			hits, total, maxScore = coll.Results(), coll.Total(), coll.MaxScore()
+			earlyStopped, facetResults = coll.EarlyStopped(), coll.FacetResults()
+		}
+	case psColl != nil:
+		// the searcher drives, and the collector is told what it finds
+		err = search.CollectPerSegment(ctx, psSearcher, psColl, collector.CheckDoneEvery)
+		if err == nil {
+			err = psColl.Finish(ctx, psSearcher, indexReader)
+		}
+		if err == nil {
+			hits, total, maxScore, earlyStopped = psColl.Results(), psColl.Total(), psColl.MaxScore(), psColl.EarlyStopped()
+		}
+	default:
+		err = psSortedColl.Collect(ctx, psSearcher, indexReader)
+		if err == nil {
+			hits, total, maxScore = psSortedColl.Results(), psSortedColl.Total(), psSortedColl.MaxScore()
+			earlyStopped, facetResults = psSortedColl.EarlyStopped(), psSortedColl.FacetResults()
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
-
-	hits := coll.Results()
 
 	var highlighter highlight.Highlighter
 
@@ -1084,7 +1173,7 @@ func (i *indexImpl) SearchInContext(ctx context.Context, req *SearchRequest) (sr
 	}
 
 	totalRelation := TotalRelationEq
-	if coll.EarlyStopped() {
+	if earlyStopped {
 		totalRelation = TotalRelationGte
 	}
 	rv := &SearchResult{
@@ -1093,12 +1182,12 @@ func (i *indexImpl) SearchInContext(ctx context.Context, req *SearchRequest) (sr
 			Successful: 1,
 		},
 		Hits:          hits,
-		Total:         coll.Total(),
+		Total:         total,
 		TotalRelation: totalRelation,
-		MaxScore:      coll.MaxScore(),
+		MaxScore:      maxScore,
 		Took:          searchDuration,
-		Facets:        coll.FacetResults(),
 	}
+	rv.Facets = facetResults
 
 	// rescore if fusion flag is set
 	if rescorer != nil {
@@ -1237,6 +1326,11 @@ func LoadAndHighlightAllFields(
 	totalStoredFieldsBytes += bytes
 	if err != nil {
 		return err, totalStoredFieldsBytes
+	}
+	// a document that has no descendants (most have none) has nothing more to
+	// load, and nothing to allocate for it
+	if len(root.Descendants) == 0 {
+		return nil, totalStoredFieldsBytes
 	}
 	// collect all descendant documents
 	nestedDocs := make([]*search.NestedDocumentMatch, 0, len(root.Descendants))

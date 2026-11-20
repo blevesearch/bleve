@@ -1,0 +1,164 @@
+//  Copyright (c) 2026 Couchbase, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// 		http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package bleve
+
+import (
+	"math/rand"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/blevesearch/bleve/v2/index/scorch"
+	index "github.com/blevesearch/bleve_index_api"
+)
+
+// skipTestIndex builds an index whose terms have many blocks of postings, with
+// frequencies and field lengths that vary a lot from block to block, so that a
+// lone term search has blocks to skip. The segments have 9000 docs: more than the
+// 4096 of a batch of the algorithms that work on windows of docs, and than the 8192
+// of their outer window, so that they cross the edges of those. With deletions, one
+// doc in 20 is deleted after the fact.
+func skipTestIndex(t testing.TB, model string, deletions bool) (Index, func()) {
+	t.Helper()
+	return skipTestIndexN(t, model, deletions, 27000, 300)
+}
+
+// skipTestIndexN is skipTestIndex for a number of docs, of which starsPer100k
+// in every 100000 are "stars": short, with a high frequency of "hot".
+func skipTestIndexN(t testing.TB, model string, deletions bool, docs, starsPer100k int) (Index, func()) {
+	t.Helper()
+	return skipTestIndexB(t, model, deletions, docs, starsPer100k, 3)
+}
+
+// skipTestIndexB is skipTestIndexN for a number of segments (batches).
+func skipTestIndexB(t testing.TB, model string, deletions bool, docs, starsPer100k, batches int) (Index, func()) {
+	t.Helper()
+	dir := createTmpIndexPath(t)
+	im := NewIndexMapping()
+	im.ScoringModel = model
+	idx, err := NewUsing(dir, im, scorch.Name, scorch.Name, map[string]interface{}{
+		// no merging: the segments, and the deletions in them, stay as made
+		"scorchMergePlanOptions": map[string]interface{}{"MaxSegmentSize": 2},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanup := func() {
+		_ = idx.Close()
+		cleanupTmpIndexPath(t, dir)
+	}
+
+	rnd := rand.New(rand.NewSource(7))
+	zipf := rand.NewZipf(rnd, 1.3, 3, 999)
+	for bt := 0; bt < batches; bt++ {
+		b := idx.NewBatch()
+		for i := bt * docs / batches; i < (bt+1)*docs/batches; i++ {
+			var sb strings.Builder
+			// "hot" is in every doc; a few docs, spread all over, have it often
+			// and are short, the rest once and long: the best hits are rare, and
+			// most blocks have none of them. (Doc numbers within a segment aren't
+			// in the order of the docs, so no order could be relied on.)
+			words := 30 + rnd.Intn(40)
+			if rnd.Intn(100000) < starsPer100k {
+				words = 3 + rnd.Intn(5)
+				sb.WriteString("hot hot hot hot hot hot ")
+			} else {
+				sb.WriteString("hot ")
+			}
+			for k := words; k > 0; k-- {
+				sb.WriteString("w" + strconv.FormatUint(zipf.Uint64(), 10) + " ")
+			}
+			// "common" is everywhere, with a frequency that is mostly 1
+			for r := 1 + rnd.Intn(rnd.Intn(8)+1)/4; r > 0; r-- {
+				sb.WriteString("common ")
+			}
+			if err := b.Index(strconv.Itoa(i), map[string]interface{}{"body": sb.String()}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		persisted := make(chan error, 1)
+		b.SetPersistedCallback(func(err error) { persisted <- err })
+		if err := idx.Batch(b); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-persisted; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if deletions {
+		b := idx.NewBatch()
+		for i := 0; i < docs; i += 20 {
+			b.Delete(strconv.Itoa(i))
+		}
+		if err := idx.Batch(b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return idx, cleanup
+}
+
+// The skipping has to be skipping: a search for few hits reads fewer bytes than
+// one that needs every block, and without deletions it still counts exactly.
+func TestPerSegmentTermBlockSkippingReadsLess(t *testing.T) {
+	idx, cleanup := skipTestIndex(t, index.BM25Scoring, false)
+	defer cleanup()
+
+	bytesOf := func(size int) (uint64, *SearchResult) {
+		res, err := idx.Search(NewSearchRequestOptions(termQueryOn("body", "hot"), size, 0, false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.Cost, res
+	}
+	// warm: the first query on a segment pays for its metadata
+	bytesOf(10)
+	few, resFew := bytesOf(10)
+	all, resAll := bytesOf(27000)
+	if resFew.TotalRelation != TotalRelationEq || resFew.Total != resAll.Total {
+		t.Fatalf("total %d (%v) for 10 hits, %d (%v) for all", resFew.Total, resFew.TotalRelation,
+			resAll.Total, resAll.TotalRelation)
+	}
+	// the skip data of the term is read either way, and the blocks are small
+	// (a few dozen bytes: the docs are consecutive), so it's the difference that
+	// tells
+	if few*100 > all*92 {
+		t.Fatalf("10 hits read %d bytes, all of them %d: nothing was skipped", few, all)
+	}
+	t.Logf("10 hits: %d bytes, all hits: %d bytes", few, all)
+}
+
+// BenchmarkTermBlockSkipping is a lone scored term search where most blocks
+// can be skipped ("hot": the best hits are in the first blocks of each
+// segment), and one where none can ("common").
+func BenchmarkTermBlockSkipping(b *testing.B) {
+	idx, cleanup := skipTestIndexN(b, index.BM25Scoring, false, 200000, 20)
+	defer cleanup()
+	for _, term := range []string{"hot", "common"} {
+		q := termQueryOn("body", term)
+		for i := 0; i < 50; i++ {
+			if _, err := idx.Search(NewSearchRequestOptions(q, 10, 0, false)); err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.Run(term, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if _, err := idx.Search(NewSearchRequestOptions(q, 10, 0, false)); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

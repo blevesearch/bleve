@@ -54,3 +54,5 @@ replace github.com/blevesearch/scorch_segment_api/v2 => /Users/gautham.k/project
 replace github.com/blevesearch/vellum => /Users/gautham.k/projects/vellum
 
 replace github.com/blevesearch/freeway => /Users/gautham.k/projects/freeway
+
+replace github.com/blevesearch/bleve_index_api => /Users/gautham.k/projects/bleve_index_api
