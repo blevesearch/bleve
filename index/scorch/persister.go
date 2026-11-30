@@ -167,6 +167,8 @@ OUTER:
 			break OUTER
 		case ew = <-s.persisterNotifier:
 			persistWatchers = append(persistWatchers, ew)
+		case <-s.purgeRequestCh:
+			s.purgeOldData()
 		default:
 		}
 		if ew != nil && ew.epoch > lastMergedEpoch {
@@ -274,9 +276,7 @@ OUTER:
 		case s.introducerNotifier <- w:
 		}
 
-		if ok := s.fireEvent(EventKindPurgerCheck, 0); ok {
-			s.removeOldData() // might as well cleanup while waiting
-		}
+		s.purgeOldData() // might as well cleanup while waiting
 
 		atomic.AddUint64(&s.stats.TotPersistLoopWait, 1)
 
@@ -290,6 +290,8 @@ OUTER:
 			// if the watchers are already caught up then let them wait,
 			// else let them continue to do the catch up
 			persistWatchers = append(persistWatchers, ew)
+		case <-s.purgeRequestCh:
+			s.purgeOldData()
 		}
 
 		atomic.AddUint64(&s.stats.TotPersistLoopEnd, 1)
@@ -1273,6 +1275,22 @@ func (s *Scorch) removeBoltFileWriterIDs(ids map[string]struct{}) error {
 		return err
 	}
 	return nil
+}
+
+// removes old data if the purger check event allows it. Must only be called
+// from the persister, as files it writes are not protected until committed.
+func (s *Scorch) purgeOldData() {
+	if ok := s.fireEvent(EventKindPurgerCheck, 0); ok {
+		s.removeOldData()
+	}
+}
+
+// asks the persister to remove old data at its next opportunity
+func (s *Scorch) requestPurge() {
+	select {
+	case s.purgeRequestCh <- struct{}{}:
+	default:
+	}
 }
 
 func (s *Scorch) removeOldData() {
