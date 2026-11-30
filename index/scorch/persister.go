@@ -623,7 +623,13 @@ func persistToDirectory(seg segment.UnpersistedSegment, d index.Directory,
 		return err
 	}
 
-	_, err = sg.WriteTo(w)
+	// process the segment with the writer callback for path, as persisting
+	// to path would, when the segment supports it
+	if sp, ok := seg.(segment.UnpersistedSegmentWithCallbacks); ok {
+		_, err = sp.PersistToWriter(w, path)
+	} else {
+		_, err = sg.WriteTo(w)
+	}
 	w.Close()
 
 	return err
