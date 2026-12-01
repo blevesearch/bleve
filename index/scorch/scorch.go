@@ -44,8 +44,12 @@ var ErrClosed = fmt.Errorf("scorch closed")
 type Scorch struct {
 	nextSegmentID uint64
 	stats         Stats
-	zapStats      segment.Stats
-	iStats        internalStats
+
+	// pending holds the segment currently being fed by multiple batches when
+	// long-lived segments are in use.
+	pending  pendingSegmentState
+	zapStats segment.Stats
+	iStats   internalStats
 
 	readOnly      bool
 	version       uint8
@@ -55,6 +59,13 @@ type Scorch struct {
 	path          string
 
 	unsafeBatch bool
+
+	// longLivedSegments folds many batches into one segment instead of making
+	// a segment per batch. It changes when a batch becomes visible: documents
+	// are searchable once the open segment closes, within LongSegmentMaxAge,
+	// rather than when Batch returns. Off by default so a library caller keeps
+	// the immediate-visibility contract; cbft turns it on.
+	longLivedSegments bool
 
 	rootLock sync.RWMutex
 
@@ -233,6 +244,10 @@ func NewScorch(storeName string,
 	if ok {
 		rv.unsafeBatch = ub
 	}
+	lls, ok := config["longLivedSegments"].(bool)
+	if ok {
+		rv.longLivedSegments = lls
+	}
 	ecbName, ok := config["eventCallbackName"].(string)
 	if ok {
 		rv.onEvent = RegistryEventCallbacks[ecbName]
@@ -347,6 +362,15 @@ func (s *Scorch) Open() error {
 	s.asyncTasks.Add(1)
 	go s.introducerLoop()
 
+	if s.longLivedSegments {
+		s.asyncTasks.Add(1)
+		go s.pendingSegmentLoop()
+
+		s.pending.flushCh = make(chan *pendingSegment, LongSegmentFlushQueue)
+		s.asyncTasks.Add(1)
+		go s.pendingFlushLoop()
+	}
+
 	if s.trainer != nil {
 		s.asyncTasks.Add(1)
 		go s.trainer.trainLoop()
@@ -441,6 +465,16 @@ func (s *Scorch) openBolt() error {
 }
 
 func (s *Scorch) Close() (err error) {
+	// Close any segment still open, then wait for the flusher to drain before
+	// signalling shutdown. flushPendingSegmentIfAny only dispatches, and a
+	// flush ends in prepareSegment sending to s.introductions -- so closing
+	// closeCh first lets the introducer exit and leaves that send with no
+	// receiver, deadlocking the flusher against asyncTasks.Wait() below.
+	err = s.flushPendingSegmentIfAny()
+	if err != nil {
+		return
+	}
+	s.waitPendingFlushes()
 	startTime := time.Now()
 	defer func() {
 		s.fireEvent(EventKindClose, time.Since(startTime))
@@ -541,17 +575,47 @@ func (s *Scorch) Batch(batch *index.Batch) (err error) {
 
 	if numUpdates > 0 {
 		go func() {
-			for k := range batch.IndexOps {
-				doc := batch.IndexOps[k]
-				if doc != nil {
-					// put the work on the queue
-					s.analysisQueue.Queue(func() {
+			// Hand the documents to the analysis queue in chunks
+			chunkSize := analysisChunkSize(int(numUpdates), s.analysisQueue.NumWorkers())
+			chunk := make([]index.Document, 0, chunkSize)
+			dispatch := func() {
+				if len(chunk) == 0 {
+					return
+				}
+				work := chunk
+				s.analysisQueue.Queue(func() {
+					for _, doc := range work {
 						analyze(doc, s.setSpatialAnalyzerPlugin)
 						resultChan <- doc
-					})
+					}
+				})
+				chunk = make([]index.Document, 0, chunkSize)
+			}
+			for k := range batch.IndexOps {
+				doc := batch.IndexOps[k]
+				if doc == nil {
+					continue
+				}
+				// drop the batch map's reference as we go. Safe because this
+				// goroutine is the only one touching IndexOps here.
+				batch.IndexOps[k] = nil
+				chunk = append(chunk, doc)
+				if len(chunk) == chunkSize {
+					dispatch()
 				}
 			}
+			dispatch()
 		}()
+	}
+
+	// With long-lived segments on, a plugin that can stream does; the path
+	// below is for everyone else -- a library caller that has not opted in, and
+	// zapx v16 and older, which do not implement StreamingSegmentPlugin.
+	if s.longLivedSegments {
+		if streamPlugin, ok := s.segPlugin.(segment.StreamingSegmentPlugin); ok {
+			return s.batchIntoPendingSegment(streamPlugin, batch, ids,
+				numUpdates, numDeletes, numPlainTextBytes, resultChan, start)
+		}
 	}
 
 	// wait for analysis result
@@ -878,6 +942,26 @@ func (s *Scorch) setSpatialAnalyzerPlugin(f index.Field) {
 			sf.SetSpatialAnalyzerPlugin(s.spatialPlugin)
 		}
 	}
+}
+
+// maxAnalysisChunkSize caps how many documents one analysis work item covers.
+const maxAnalysisChunkSize = 64
+
+// analysisChunkSize picks how many documents per analysis work item, aiming for
+// several chunks per worker so uneven per-document cost still spreads evenly.
+func analysisChunkSize(numDocs, numWorkers int) int {
+	if numWorkers < 1 {
+		numWorkers = 1
+	}
+	targetChunks := numWorkers * 4
+	size := (numDocs + targetChunks - 1) / targetChunks
+	if size < 1 {
+		return 1
+	}
+	if size > maxAnalysisChunkSize {
+		return maxAnalysisChunkSize
+	}
+	return size
 }
 
 func analyze(d index.Document, fn customAnalyzerPluginInitFunc) {
