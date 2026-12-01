@@ -33,6 +33,11 @@ type Stats struct {
 	TotBatchesEmpty            uint64
 	CurMergingUnpersistedBytes uint64
 
+	// Why each long-lived segment was closed.
+	TotPendingSegmentFlushOnFull     uint64
+	TotPendingSegmentFlushOnConflict uint64
+	TotPendingSegmentFlushOnAge      uint64
+
 	TotBatchIntroTime uint64
 	MaxBatchIntroTime uint64
 

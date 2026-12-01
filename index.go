@@ -102,6 +102,16 @@ func (b *Batch) TotalDocsSize() uint64 {
 	return b.totalSize
 }
 
+// AddReceivedBytes records the wire size of one mutation folded into this batch
+func (b *Batch) AddReceivedBytes(n uint64) {
+	b.internal.AddReceivedBytes(n)
+}
+
+// ReceivedBytes is the summed wire size of the mutations in this batch.
+func (b *Batch) ReceivedBytes() uint64 {
+	return b.internal.ReceivedBytes
+}
+
 // IndexAdvanced adds the specified index operation to the
 // batch which skips the mapping.  NOTE: the bleve Index is not updated
 // until the batch is executed.
