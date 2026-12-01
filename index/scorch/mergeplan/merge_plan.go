@@ -171,6 +171,7 @@ var DefaultMergePlanOptions = MergePlanOptions{
 	SegmentsPerMergeTask: 10,
 	FloorSegmentSize:     2000,
 	ReclaimDeletesWeight: 2.0,
+	FileSizeBasedMerge:   true,
 }
 
 // SingleSegmentMergePlanOptions helps in creating a
