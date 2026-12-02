@@ -1506,11 +1506,11 @@ func (s *Scorch) DropFileWriterIDs(ids map[string]struct{}) error {
 
 	// rollback snapshots still reference files that may be under the dropped
 	// ids; wait for them to be removed along with the merged root files
-	rollbackFiles, err := s.rollbackZapFiles()
+	oldFiles, err := s.oldZapFiles()
 	if err != nil {
 		return err
 	}
-	filePaths = append(filePaths, rollbackFiles...)
+	filePaths = append(filePaths, oldFiles...)
 
 	// wait for files to be cleaned up by persister
 	err = s.waitTillFileCleanup(filePaths)
@@ -1522,7 +1522,7 @@ func (s *Scorch) DropFileWriterIDs(ids map[string]struct{}) error {
 }
 
 // returns the zap files referenced by persisted snapshots but not by the root
-func (s *Scorch) rollbackZapFiles() ([]string, error) {
+func (s *Scorch) oldZapFiles() ([]string, error) {
 	fileNames, err := s.loadZapFileNames()
 	if err != nil {
 		return nil, err
