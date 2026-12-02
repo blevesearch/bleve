@@ -167,6 +167,8 @@ OUTER:
 			break OUTER
 		case ew = <-s.persisterNotifier:
 			persistWatchers = append(persistWatchers, ew)
+		case <-s.purgeRequestCh:
+			s.purgeOldData()
 		default:
 		}
 		if ew != nil && ew.epoch > lastMergedEpoch {
@@ -274,9 +276,7 @@ OUTER:
 		case s.introducerNotifier <- w:
 		}
 
-		if ok := s.fireEvent(EventKindPurgerCheck, 0); ok {
-			s.removeOldData() // might as well cleanup while waiting
-		}
+		s.purgeOldData() // might as well cleanup while waiting
 
 		atomic.AddUint64(&s.stats.TotPersistLoopWait, 1)
 
@@ -290,6 +290,8 @@ OUTER:
 			// if the watchers are already caught up then let them wait,
 			// else let them continue to do the catch up
 			persistWatchers = append(persistWatchers, ew)
+		case <-s.purgeRequestCh:
+			s.purgeOldData()
 		}
 
 		atomic.AddUint64(&s.stats.TotPersistLoopEnd, 1)
@@ -709,6 +711,9 @@ func prepareBoltSnapshot(snapshot *IndexSnapshot, tx *util.BoltTxImpl, path stri
 	filenames := make([]string, 0, len(snapshot.segment))
 	newSegmentPaths := make(map[uint64]string, len(snapshot.segment))
 
+	// writer ids of the segment files this snapshot references
+	segmentWriterIDs := make(map[string]struct{})
+
 	// first ensure that each segment in this snapshot has been persisted
 	for _, segmentSnapshot := range snapshot.segment {
 		snapshotSegmentKey := encodeUvarintAscending(nil, segmentSnapshot.id)
@@ -718,6 +723,9 @@ func prepareBoltSnapshot(snapshot *IndexSnapshot, tx *util.BoltTxImpl, path stri
 		}
 		switch seg := segmentSnapshot.segment.(type) {
 		case segment.PersistedSegment:
+			if segWithCallbacks, ok := seg.(segment.SegmentWithCallbacks); ok {
+				segmentWriterIDs[segWithCallbacks.CallbackId()] = struct{}{}
+			}
 			segPath := seg.Path()
 			_, err = copyToDirectory(segPath, d)
 			if err != nil {
@@ -743,6 +751,10 @@ func prepareBoltSnapshot(snapshot *IndexSnapshot, tx *util.BoltTxImpl, path stri
 				return nil, nil, err
 			}
 			filenames = append(filenames, filename)
+			// written with the same writer as the snapshot
+			if _, ok := seg.(segment.SegmentWithCallbacks); ok {
+				segmentWriterIDs[writer.Id()] = struct{}{}
+			}
 		default:
 			return nil, nil, fmt.Errorf("unknown segment type: %T", seg)
 		}
@@ -784,6 +796,22 @@ func prepareBoltSnapshot(snapshot *IndexSnapshot, tx *util.BoltTxImpl, path stri
 				return nil, nil, err
 			}
 		}
+	}
+
+	// kept unprocessed, so a relabel to a new writer id leaves it unchanged
+	// and the ids stay reported in use until the snapshot is removed
+	ids := make([]string, 0, len(segmentWriterIDs))
+	for id := range segmentWriterIDs {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	idsBytes, err := json.Marshal(ids)
+	if err != nil {
+		return nil, nil, err
+	}
+	err = metaBucket.Put(util.BoltSegmentWriterIDsKey, idsBytes, nil)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	return filenames, newSegmentPaths, nil
@@ -1152,6 +1180,22 @@ func (s *Scorch) boltFileWriterIDsInUse() (map[string]struct{}, error) {
 				return err
 			}
 			idMap[string(id)] = struct{}{}
+
+			// the writer ids of the segments the snapshot references, absent
+			// for snapshots persisted before they were recorded
+			idsBytes, err := metaBucket.Get(util.BoltSegmentWriterIDsKey, nil)
+			if err != nil {
+				return err
+			}
+			if idsBytes != nil {
+				var ids []string
+				if err := json.Unmarshal(idsBytes, &ids); err != nil {
+					return err
+				}
+				for _, id := range ids {
+					idMap[id] = struct{}{}
+				}
+			}
 		}
 		return nil
 	})
@@ -1273,6 +1317,22 @@ func (s *Scorch) removeBoltFileWriterIDs(ids map[string]struct{}) error {
 		return err
 	}
 	return nil
+}
+
+// removes old data if the purger check event allows it. Must only be called
+// from the persister, as files it writes are not protected until committed.
+func (s *Scorch) purgeOldData() {
+	if ok := s.fireEvent(EventKindPurgerCheck, 0); ok {
+		s.removeOldData()
+	}
+}
+
+// asks the persister to remove old data at its next opportunity
+func (s *Scorch) requestPurge() {
+	select {
+	case s.purgeRequestCh <- struct{}{}:
+	default:
+	}
 }
 
 func (s *Scorch) removeOldData() {
