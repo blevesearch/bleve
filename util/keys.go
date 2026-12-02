@@ -31,6 +31,7 @@ var (
 	BoltUpdatedFieldsKey          = []byte("fields")
 	TotBytesWrittenKey            = []byte("TotBytesWritten")
 	BoltMetaDataFileWriterIDKey   = []byte("fileWriterID")
+	BoltSegmentWriterIDsKey       = []byte("segmentWriterIDs")
 
 	MappingInternalKey = []byte("_mapping")
 )

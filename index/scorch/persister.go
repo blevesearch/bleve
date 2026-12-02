@@ -711,6 +711,10 @@ func prepareBoltSnapshot(snapshot *IndexSnapshot, tx *util.BoltTxImpl, path stri
 	filenames := make([]string, 0, len(snapshot.segment))
 	newSegmentPaths := make(map[uint64]string, len(snapshot.segment))
 
+	// segments persisted here are written with the same writer as the
+	// snapshot; persisted ones may still be under older writer ids
+	segmentWriterIDs := map[string]struct{}{writer.Id(): {}}
+
 	// first ensure that each segment in this snapshot has been persisted
 	for _, segmentSnapshot := range snapshot.segment {
 		snapshotSegmentKey := encodeUvarintAscending(nil, segmentSnapshot.id)
@@ -720,6 +724,9 @@ func prepareBoltSnapshot(snapshot *IndexSnapshot, tx *util.BoltTxImpl, path stri
 		}
 		switch seg := segmentSnapshot.segment.(type) {
 		case segment.PersistedSegment:
+			if segWithCallbacks, ok := seg.(segment.SegmentWithCallbacks); ok {
+				segmentWriterIDs[segWithCallbacks.CallbackId()] = struct{}{}
+			}
 			segPath := seg.Path()
 			_, err = copyToDirectory(segPath, d)
 			if err != nil {
@@ -786,6 +793,22 @@ func prepareBoltSnapshot(snapshot *IndexSnapshot, tx *util.BoltTxImpl, path stri
 				return nil, nil, err
 			}
 		}
+	}
+
+	// kept unprocessed, so a relabel to a new writer id leaves it unchanged
+	// and the ids stay reported in use until the snapshot is removed
+	ids := make([]string, 0, len(segmentWriterIDs))
+	for id := range segmentWriterIDs {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	idsBytes, err := json.Marshal(ids)
+	if err != nil {
+		return nil, nil, err
+	}
+	err = metaBucket.Put(util.BoltSegmentWriterIDsKey, idsBytes, nil)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	return filenames, newSegmentPaths, nil
@@ -1154,6 +1177,22 @@ func (s *Scorch) boltFileWriterIDsInUse() (map[string]struct{}, error) {
 				return err
 			}
 			idMap[string(id)] = struct{}{}
+
+			// the writer ids of the segments the snapshot references, absent
+			// for snapshots persisted before they were recorded
+			idsBytes, err := metaBucket.Get(util.BoltSegmentWriterIDsKey, nil)
+			if err != nil {
+				return err
+			}
+			if idsBytes != nil {
+				var ids []string
+				if err := json.Unmarshal(idsBytes, &ids); err != nil {
+					return err
+				}
+				for _, id := range ids {
+					idMap[id] = struct{}{}
+				}
+			}
 		}
 		return nil
 	})

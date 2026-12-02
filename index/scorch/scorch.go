@@ -1352,6 +1352,11 @@ func (s *Scorch) FileWriterIDsInUse() (map[string]struct{}, error) {
 
 	keyMap := make(map[string]struct{})
 	for _, segmentSnapShot := range s.root.segment {
+		// in-memory segments are not on disk yet and get the latest writer
+		// id when persisted, so only persisted ones are reported
+		if _, ok := segmentSnapShot.segment.(segment.PersistedSegment); !ok {
+			continue
+		}
 		if seg, ok := segmentSnapShot.segment.(segment.SegmentWithCallbacks); ok {
 			keyMap[seg.CallbackId()] = struct{}{}
 		}
