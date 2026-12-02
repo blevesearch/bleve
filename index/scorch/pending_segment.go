@@ -63,6 +63,13 @@ type pendingSegment struct {
 	// it instead of flushing. The queue is FIFO with one consumer, so by the
 	// time it is closed every segment dispatched before it is introduced.
 	barrier chan struct{}
+
+	// Set by the builder goroutine under LongSegmentParallelBuild; builtCh is
+	// closed when the other three are readable.
+	built      segment.Segment
+	builtBytes uint64
+	builtErr   error
+	builtCh    chan struct{}
 }
 
 func newPendingSegment(b segment.StreamingSegmentBuilder) *pendingSegment {

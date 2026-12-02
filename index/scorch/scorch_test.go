@@ -3671,9 +3671,14 @@ func TestPersistSnapshotMaybeMergeMultipleWorkers(t *testing.T) {
 		}
 	}()
 
+	// Chunking is sized from the index's InMemoryMergeTargetSize now, not from
+	// MaxSizeInMemoryMergePerWorker -- that option only sets the merge
+	// planner's FloorSegmentFileSize. Halving the total still asks for two
+	// chunks, which is what this test is about.
 	po := &persisterOptions{
 		NumPersisterWorkers:           2,
 		MaxSizeInMemoryMergePerWorker: totalMemoryUsed / 2,
+		InMemoryMergeTargetSize:       totalMemoryUsed / 2,
 	}
 
 	persisted, err := s.persistSnapshotMaybeMerge(snapshot, po)
@@ -3959,5 +3964,100 @@ func checkUint64Stat(t *testing.T, m map[string]interface{}, key string, want ui
 	}
 	if got != want {
 		t.Errorf("stat %q: got %d, want %d", key, got, want)
+	}
+}
+
+// TestInMemoryMergeTargetSizePerIndex pins the per-index plumbing: the value
+// comes from the index's own scorchPersisterOptions, falls back to the default
+// when absent, and is rejected when explicitly non-positive -- a zero would
+// make numBatches equal the backlog size and give one chunk per segment.
+func TestInMemoryMergeTargetSizePerIndex(t *testing.T) {
+	tests := []struct {
+		name      string
+		config    string
+		want      int
+		expectErr bool
+	}{
+		{
+			name:   "absent falls back to the default",
+			config: `{"scorchPersisterOptions": {"persisterNapTimeMSec": 1}}`,
+			want:   DefaultInMemoryMergeTargetSize,
+		},
+		{
+			name:   "set per index",
+			config: `{"scorchPersisterOptions": {"inMemoryMergeTargetSize": 52428800}}`,
+			want:   50 * 1024 * 1024,
+		},
+		{
+			name:   "no persister options at all",
+			config: `{}`,
+			want:   DefaultInMemoryMergeTargetSize,
+		},
+		{
+			name:      "explicit zero is rejected",
+			config:    `{"scorchPersisterOptions": {"inMemoryMergeTargetSize": 0}}`,
+			expectErr: true,
+		},
+		{
+			name:      "negative is rejected",
+			config:    `{"scorchPersisterOptions": {"inMemoryMergeTargetSize": -1}}`,
+			expectErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var config map[string]interface{}
+			if err := json.Unmarshal([]byte(tc.config), &config); err != nil {
+				t.Fatal(err)
+			}
+			s := &Scorch{config: config}
+			po, err := s.parsePersisterOptions()
+			if tc.expectErr {
+				if err == nil {
+					t.Fatalf("want an error, got target=%d", po.InMemoryMergeTargetSize)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if po.InMemoryMergeTargetSize != tc.want {
+				t.Errorf("InMemoryMergeTargetSize = %d, want %d",
+					po.InMemoryMergeTargetSize, tc.want)
+			}
+		})
+	}
+}
+
+// TestInMemoryMergeTargetSizeIsIndependentPerIndex is the point of making this
+// per index rather than a package var: two indexes open at once must chunk to
+// their own targets.
+func TestInMemoryMergeTargetSizeIsIndependentPerIndex(t *testing.T) {
+	parse := func(cfg string) int {
+		t.Helper()
+		var config map[string]interface{}
+		if err := json.Unmarshal([]byte(cfg), &config); err != nil {
+			t.Fatal(err)
+		}
+		s := &Scorch{config: config}
+		po, err := s.parsePersisterOptions()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return po.InMemoryMergeTargetSize
+	}
+
+	small := parse(`{"scorchPersisterOptions": {"inMemoryMergeTargetSize": 16777216}}`)
+	large := parse(`{"scorchPersisterOptions": {"inMemoryMergeTargetSize": 419430400}}`)
+
+	if small != 16*1024*1024 {
+		t.Errorf("small index target = %d, want 16MB", small)
+	}
+	if large != 400*1024*1024 {
+		t.Errorf("large index target = %d, want 400MB", large)
+	}
+	if small == large {
+		t.Error("both indexes resolved to the same target")
 	}
 }

@@ -29,14 +29,24 @@ type Stats struct {
 	TotUpdates uint64
 	TotDeletes uint64
 
-	TotBatches                 uint64
-	TotBatchesEmpty            uint64
-	CurMergingUnpersistedBytes uint64
+	TotBatches      uint64
+	TotBatchesEmpty uint64
 
 	// Why each long-lived segment was closed.
 	TotPendingSegmentFlushOnFull     uint64
 	TotPendingSegmentFlushOnConflict uint64
 	TotPendingSegmentFlushOnAge      uint64
+
+	// TotMemMergeFlushSets counts the chunks the in-memory merge cut across all
+	// persist cycles; divided by TotMemMergeBeg it gives chunks per cycle.
+	TotMemMergeFlushSets uint64
+
+	// CurMergingUnpersistedBytes is the bytes of unpersisted segments currently
+	// claimed by an in-flight in-memory merge. They are still resident -- the
+	// inputs are only released when the cycle's merge introduction lands -- but
+	// they are already being drained, so back-pressure should not keep counting
+	// them. See UnmergedMemorySegmentBytes.
+	CurMergingUnpersistedBytes uint64
 
 	TotBatchIntroTime uint64
 	MaxBatchIntroTime uint64

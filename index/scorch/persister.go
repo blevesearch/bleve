@@ -76,6 +76,10 @@ var (
 	// those segments
 	DefaultMinSegmentsForInMemoryMerge int = 2
 
+	// DefaultInMemoryMergeTargetSize is the default for
+	// persisterOptions.InMemoryMergeTargetSize.
+	DefaultInMemoryMergeTargetSize int = 200 * 1024 * 1024
+
 	// number workers which parallely perform an in-memory merge of the segments
 	// followed by a flush operation.
 	DefaultNumPersisterWorkers int = 1
@@ -135,6 +139,14 @@ type persisterOptions struct {
 	// MaxSizeInMemoryMerge is the maximum size of data that a single persister
 	// worker is allowed to work on
 	MaxSizeInMemoryMergePerWorker int
+
+	// InMemoryMergeTargetSize is the target size of ONE in-memory merge's
+	// output; the cycle's chunk count is the total unpersisted bytes divided by
+	// it. Deliberately not MaxSizeInMemoryMergePerWorker, which sets the merge
+	// planner's FloorSegmentFileSize -- one knob for both coupled the on-disk
+	// first tier to the in-memory chunk size. Per index, since the right chunk
+	// size follows that index's own ingest rate.
+	InMemoryMergeTargetSize int
 }
 
 type notificationChan chan struct{}
@@ -385,6 +397,7 @@ func (s *Scorch) parsePersisterOptions() (*persisterOptions, error) {
 		MemoryPressurePauseThreshold:  DefaultMemoryPressurePauseThreshold,
 		NumPersisterWorkers:           DefaultNumPersisterWorkers,
 		MaxSizeInMemoryMergePerWorker: DefaultMaxSizeInMemoryMergePerWorker,
+		InMemoryMergeTargetSize:       DefaultInMemoryMergeTargetSize,
 	}
 	if v, ok := s.config["scorchPersisterOptions"]; ok {
 		b, err := util.MarshalJSON(v)
@@ -416,6 +429,11 @@ func validatePersisterOptions(options *persisterOptions) error {
 	if options.NumPersisterWorkers > 1 && options.MaxSizeInMemoryMergePerWorker == 0 {
 		return fmt.Errorf("MaxSizeInMemoryMergePerWorker must be greater than 0 when NumPersisterWorkers > 1")
 	}
+	// Absence leaves the default in place, so only an explicit non-positive
+	// value reaches here, and it would make every segment its own chunk.
+	if options.InMemoryMergeTargetSize <= 0 {
+		return fmt.Errorf("InMemoryMergeTargetSize must be greater than 0")
+	}
 	return nil
 }
 
@@ -442,6 +460,9 @@ type flushable struct {
 	sbsBatchSnapshots []*SegmentSnapshot
 }
 
+// Deprecated: the one-shot legacy in-memory flush is no longer selectable --
+// persistSnapshotMaybeMerge sizes every cycle from the total unpersisted bytes.
+// Kept so the option combination can still be recognised and logged.
 func legacyFlushBehaviour(maxSizeInMemoryMergePerWorker, numPersisterWorkers int) bool {
 	// DefaultMaxSizeInMemoryMergePerWorker = 0 is a special value to preserve the legacy
 	// one-shot in-memory merge + flush behaviour.
@@ -479,46 +500,63 @@ func (s *Scorch) persistSnapshotMaybeMerge(snapshot *IndexSnapshot, po *persiste
 		return false, nil
 	}
 
-	// create our flushSet, which will be an array of flushable objects,
-	// each of which will be a batch of segments to merge and persist.
-	// We are guaranteed that at least one flushable object will be created,
-	// since we have already ensured that at least one unpersisted segment is present.
+	// Shape the cycle from the TOTAL unpersisted bytes rather than cutting
+	// greedily at a fixed size. Greedy cutting left a runt trailing chunk and
+	// produced total/20MB chunks -- 80 merges on a 1.6 GB backlog. Dividing the
+	// total evenly gives same-sized outputs and a count that grows with it.
+	totalSize := 0
+	for _, sz := range sbsSizes {
+		totalSize += sz
+	}
+	target := po.InMemoryMergeTargetSize
+	if target < 1 {
+		// a po built in code rather than parsed; parsePersisterOptions always
+		// sets this and validatePersisterOptions rejects a non-positive one
+		target = DefaultInMemoryMergeTargetSize
+	}
+	//
+	// Round DOWN. Rounding up overshoots and the even division then undershoots:
+	// 220 MB against a 200 MB target gives 2 chunks of 110 MB. Rounding down
+	// makes perBatch >= target, with chunks in [target, 2*target).
+	numBatches := totalSize / target
+	if numBatches < 1 {
+		numBatches = 1
+	}
+	perBatch := totalSize / numBatches
+
 	var flushSet []*flushable
-	if legacyFlushBehaviour(po.MaxSizeInMemoryMergePerWorker, po.NumPersisterWorkers) {
-		val := &flushable{
-			sbsBatch:          slices.Clone(sbs),
-			sbsBatchDrops:     slices.Clone(sbsDrops),
-			sbsBatchSnapshots: slices.Clone(unpersistedSegments),
-		}
-		flushSet = append(flushSet, val)
-	} else {
-		sbsBatch := make([]segment.Segment, 0, numUnpersistedSegments)
-		sbsBatchDrops := make([]*roaring.Bitmap, 0, numUnpersistedSegments)
-		sbsBatchSnapshots := make([]*SegmentSnapshot, 0, numUnpersistedSegments)
-		runningSize := 0
-		for i := 0; i < numUnpersistedSegments; i++ {
-			sbsBatch = append(sbsBatch, sbs[i])
-			sbsBatchDrops = append(sbsBatchDrops, sbsDrops[i])
-			sbsBatchSnapshots = append(sbsBatchSnapshots, unpersistedSegments[i])
-			runningSize += sbsSizes[i]
-			if runningSize >= po.MaxSizeInMemoryMergePerWorker && len(sbsBatch) >= DefaultMinSegmentsForInMemoryMerge {
-				flushSet = append(flushSet, &flushable{
-					sbsBatch:          slices.Clone(sbsBatch),
-					sbsBatchDrops:     slices.Clone(sbsBatchDrops),
-					sbsBatchSnapshots: slices.Clone(sbsBatchSnapshots),
-				})
-				sbsBatch, sbsBatchDrops, sbsBatchSnapshots = sbsBatch[:0], sbsBatchDrops[:0], sbsBatchSnapshots[:0]
-				runningSize = 0
-			}
-		}
-		if len(sbsBatch) > 0 {
+	sbsBatch := make([]segment.Segment, 0, numUnpersistedSegments)
+	sbsBatchDrops := make([]*roaring.Bitmap, 0, numUnpersistedSegments)
+	sbsBatchSnapshots := make([]*SegmentSnapshot, 0, numUnpersistedSegments)
+	runningSize := 0
+	for i := 0; i < numUnpersistedSegments; i++ {
+		sbsBatch = append(sbsBatch, sbs[i])
+		sbsBatchDrops = append(sbsBatchDrops, sbsDrops[i])
+		sbsBatchSnapshots = append(sbsBatchSnapshots, unpersistedSegments[i])
+		runningSize += sbsSizes[i]
+
+		// the final chunk absorbs whatever rounding left over, so never cut
+		// once numBatches-1 chunks are already closed
+		if runningSize >= perBatch &&
+			len(sbsBatch) >= DefaultMinSegmentsForInMemoryMerge &&
+			len(flushSet) < numBatches-1 {
 			flushSet = append(flushSet, &flushable{
 				sbsBatch:          slices.Clone(sbsBatch),
 				sbsBatchDrops:     slices.Clone(sbsBatchDrops),
 				sbsBatchSnapshots: slices.Clone(sbsBatchSnapshots),
 			})
+			sbsBatch, sbsBatchDrops, sbsBatchSnapshots = sbsBatch[:0], sbsBatchDrops[:0], sbsBatchSnapshots[:0]
+			runningSize = 0
 		}
 	}
+	if len(sbsBatch) > 0 {
+		flushSet = append(flushSet, &flushable{
+			sbsBatch:          slices.Clone(sbsBatch),
+			sbsBatchDrops:     slices.Clone(sbsBatchDrops),
+			sbsBatchSnapshots: slices.Clone(sbsBatchSnapshots),
+		})
+	}
+	atomic.AddUint64(&s.stats.TotMemMergeFlushSets, uint64(len(flushSet)))
 
 	// Claim these bytes for the duration of the merge. They stay resident until
 	// the merge introduction lands, but they are being drained, so the ingest
