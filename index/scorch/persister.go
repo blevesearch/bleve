@@ -711,9 +711,8 @@ func prepareBoltSnapshot(snapshot *IndexSnapshot, tx *util.BoltTxImpl, path stri
 	filenames := make([]string, 0, len(snapshot.segment))
 	newSegmentPaths := make(map[uint64]string, len(snapshot.segment))
 
-	// segments persisted here are written with the same writer as the
-	// snapshot; persisted ones may still be under older writer ids
-	segmentWriterIDs := map[string]struct{}{writer.Id(): {}}
+	// writer ids of the segment files this snapshot references
+	segmentWriterIDs := make(map[string]struct{})
 
 	// first ensure that each segment in this snapshot has been persisted
 	for _, segmentSnapshot := range snapshot.segment {
@@ -752,6 +751,10 @@ func prepareBoltSnapshot(snapshot *IndexSnapshot, tx *util.BoltTxImpl, path stri
 				return nil, nil, err
 			}
 			filenames = append(filenames, filename)
+			// written with the same writer as the snapshot
+			if _, ok := seg.(segment.SegmentWithCallbacks); ok {
+				segmentWriterIDs[writer.Id()] = struct{}{}
+			}
 		default:
 			return nil, nil, fmt.Errorf("unknown segment type: %T", seg)
 		}
