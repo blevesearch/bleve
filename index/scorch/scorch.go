@@ -1020,6 +1020,10 @@ func (s *Scorch) AddEligibleForRemoval(epoch uint64) {
 
 // UnpersistedMemoryUsed reports the bytes held by segments at root that have
 // not yet been written to disk.
+//
+// Not MemoryUsed(), which includes caches and file-backed overhead: blocking
+// ingest can only relieve what the persister drains, so gating on a total it
+// does not control can wait forever.
 func (s *Scorch) UnpersistedMemoryUsed() (rv uint64) {
 	indexSnapshot := s.currentSnapshot()
 	if indexSnapshot == nil {
@@ -1035,16 +1039,25 @@ func (s *Scorch) UnpersistedMemoryUsed() (rv uint64) {
 		}
 	}
 
-	// Discount what a merge has already claimed, so ingest resumes when the
-	// drain starts rather than when the cycle's single introduction lands. The
-	// trade is a ceiling of roughly twice the threshold: in-flight inputs plus
-	// whatever accumulates during the merge.
+	if !GateOnUnmergedOnly {
+		return rv
+	}
+
+	// Discount what a merge has already claimed. A cycle releases its inputs in
+	// one step when its introduction lands, so counting them as outstanding
+	// blocks ingest for the whole cycle. Discounting lets ingest resume as the
+	// merge starts, at the cost of a ceiling roughly twice the threshold.
 	claimed := atomic.LoadUint64(&s.stats.CurMergingUnpersistedBytes)
 	if claimed >= rv {
 		return 0
 	}
 	return rv - claimed
 }
+
+// GateOnUnmergedOnly makes UnpersistedMemoryUsed discount segments already
+// claimed by an in-flight merge, trading a higher memory ceiling for overlap
+// between draining and ingesting.
+var GateOnUnmergedOnly = true
 
 func (s *Scorch) MemoryUsed() (memUsed uint64) {
 	indexSnapshot := s.currentSnapshot()
@@ -1461,7 +1474,7 @@ func (s *Scorch) FileWriterIDsInUse() (map[string]struct{}, error) {
 		if err != nil {
 			return nil, err
 		}
-		for k := range trainerKeys {
+		for k, _ := range trainerKeys {
 			keyMap[k] = struct{}{}
 		}
 	}
@@ -1471,7 +1484,7 @@ func (s *Scorch) FileWriterIDsInUse() (map[string]struct{}, error) {
 		return nil, err
 	}
 
-	for k := range boltKeys {
+	for k, _ := range boltKeys {
 		keyMap[k] = struct{}{}
 	}
 	s.rootLock.RUnlock()
@@ -1498,7 +1511,7 @@ func (s *Scorch) DropFileWriterIDs(ids map[string]struct{}) error {
 	s.rootLock.Lock()
 	// create a done channel to ensure success of merge
 	ctx := context.Background()
-	doneCh := make(chan error, 1)
+	doneCh := make(chan error)
 	ctx = context.WithValue(ctx, mergeDoneKey, doneCh)
 
 	// PARTIAL ROLLBACK WILL NOT BE SUPPORTED DURING THIS OPERATION
@@ -1584,22 +1597,15 @@ func (s *Scorch) DropFileWriterIDs(ids map[string]struct{}) error {
 	// any races
 	ctx = context.WithValue(ctx, mergePlanFuncKey, mergePlanner)
 
+	// trigger the merge with the force merge plan
+	s.forceMergeRequestCh <- &mergerCtrl{
+		ctx: ctx,
+	}
 	s.rootLock.Unlock()
 
-	// trigger the merge with the force merge plan. Sent without holding
-	// rootLock, as the merger may need it to finish a merge already queued
-	select {
-	case s.forceMergeRequestCh <- &mergerCtrl{ctx: ctx}:
-	case <-s.closeCh:
-		return segment.ErrClosed
-	}
-
 	// blockingly wait for merge to complete
-	select {
-	case err = <-doneCh:
-	case <-s.closeCh:
-		return segment.ErrClosed
-	}
+	err = <-doneCh
+	close(doneCh)
 	if err != nil {
 		return err
 	}
@@ -1617,33 +1623,6 @@ func (s *Scorch) DropFileWriterIDs(ids map[string]struct{}) error {
 // returns an error after a timeout. It does so by checking the index directory every 5 seconds
 // for the presence of the given files, and returns once they are no longer present.
 func (s *Scorch) waitTillFileCleanup(filePaths []string) error {
-	pending := make(map[string]struct{}, len(filePaths))
-	for _, filePath := range filePaths {
-		pending[filePath] = struct{}{}
-	}
-
-	// reports whether any of the given files is still in the index directory
-	filesPresent := func() (bool, error) {
-		files, err := os.ReadDir(s.path)
-		if err != nil {
-			return false, err
-		}
-		for _, f := range files {
-			if _, ok := pending[f.Name()]; ok {
-				return true, nil
-			}
-		}
-		return false, nil
-	}
-
-	if len(pending) == 0 {
-		return nil
-	}
-	present, err := filesPresent()
-	if err != nil || !present {
-		return err
-	}
-
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 
@@ -1652,14 +1631,23 @@ func (s *Scorch) waitTillFileCleanup(filePaths []string) error {
 	for {
 		select {
 		case <-ticker.C:
-			present, err := filesPresent()
-			if err != nil || !present {
+			files, err := os.ReadDir(s.path)
+			if err != nil {
 				return err
 			}
+			for _, f := range files {
+				fname := f.Name()
+				if filepath.Ext(fname) == ".zap" {
+					for _, filePath := range filePaths {
+						if fname == filePath {
+							continue
+						}
+					}
+				}
+			}
+			return nil
 		case <-timeout:
 			return fmt.Errorf("timeout waiting for file cleanup for files: %v", filePaths)
-		case <-s.closeCh:
-			return segment.ErrClosed
 		}
 	}
 }
