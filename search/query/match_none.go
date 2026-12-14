@@ -16,11 +16,11 @@ package query
 
 import (
 	"context"
-	"encoding/json"
 
 	"github.com/blevesearch/bleve/v2/mapping"
 	"github.com/blevesearch/bleve/v2/search"
 	"github.com/blevesearch/bleve/v2/search/searcher"
+	"github.com/blevesearch/bleve/v2/util"
 	index "github.com/blevesearch/bleve_index_api"
 )
 
@@ -52,5 +52,5 @@ func (q *MatchNoneQuery) MarshalJSON() ([]byte, error) {
 		"boost":      q.BoostVal,
 		"match_none": map[string]interface{}{},
 	}
-	return json.Marshal(tmp)
+	return util.MarshalJSON(tmp)
 }

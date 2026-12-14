@@ -15,9 +15,10 @@
 package bleve
 
 import (
-	"encoding/json"
 	"sync"
 	"sync/atomic"
+
+	"github.com/blevesearch/bleve/v2/util"
 )
 
 type IndexStat struct {
@@ -36,7 +37,7 @@ func (is *IndexStat) statsMap() map[string]interface{} {
 
 func (is *IndexStat) MarshalJSON() ([]byte, error) {
 	m := is.statsMap()
-	return json.Marshal(m)
+	return util.MarshalJSON(m)
 }
 
 type IndexStats struct {
@@ -65,7 +66,7 @@ func (i *IndexStats) UnRegister(index Index) {
 func (i *IndexStats) String() string {
 	i.mutex.RLock()
 	defer i.mutex.RUnlock()
-	bytes, err := json.Marshal(i.indexes)
+	bytes, err := util.MarshalJSON(i.indexes)
 	if err != nil {
 		return "error marshaling stats"
 	}

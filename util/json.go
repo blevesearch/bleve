@@ -16,10 +16,24 @@ package util
 
 import (
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
+)
+
+// jsonOptions keeps encoding/json (v1) behavior for valid input, but with
+// v2 error semantics: input is decoded in a single streaming pass instead
+// of being fully validated up front, unmarshal stops at the first error,
+// and error messages use the v2 format.
+var jsonOptions = jsonv2.JoinOptions(
+	json.DefaultOptionsV1(),
+	json.ReportErrorsWithLegacySemantics(false),
 )
 
 // Should only be overwritten during process init()'ialization.
 var (
-	MarshalJSON   = json.Marshal
-	UnmarshalJSON = json.Unmarshal
+	MarshalJSON = func(v any) ([]byte, error) {
+		return jsonv2.Marshal(v, jsonOptions)
+	}
+	UnmarshalJSON = func(data []byte, v any) error {
+		return jsonv2.Unmarshal(data, v, jsonOptions)
+	}
 )

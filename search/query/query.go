@@ -17,6 +17,7 @@ package query
 import (
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"fmt"
 	"io"
 	"log"
@@ -131,21 +132,23 @@ func ParseQuery(input []byte) (Query, error) {
 		return NewMatchNoneQuery(), nil
 	}
 
-	var tmp map[string]interface{}
-	err := util.UnmarshalJSON(input, &tmp)
+	// only the top-level member names (and the kinds of a few values) are
+	// needed to pick the query type, so scan for them instead of decoding
+	// the whole input into a map before decoding it again below
+	keys, err := scanQueryKeys(input)
 	if err != nil {
 		return nil, err
 	}
 
-	if len(tmp) == 0 {
+	if keys.n == 0 {
 		// interpret as a match_none query
 		return NewMatchNoneQuery(), nil
 	}
 
-	_, hasFuzziness := tmp["fuzziness"]
-	_, isMatchQuery := tmp["match"]
-	_, isMatchPhraseQuery := tmp["match_phrase"]
-	_, hasTerms := tmp["terms"]
+	hasFuzziness := keys.has("fuzziness")
+	isMatchQuery := keys.has("match")
+	isMatchPhraseQuery := keys.has("match_phrase")
+	hasTerms := keys.has("terms")
 	if hasFuzziness && !isMatchQuery && !isMatchPhraseQuery && !hasTerms {
 		var rv FuzzyQuery
 		err := util.UnmarshalJSON(input, &rv)
@@ -184,7 +187,7 @@ func ParseQuery(input []byte) (Query, error) {
 		}
 		return &rv, nil
 	}
-	_, isTermQuery := tmp["term"]
+	isTermQuery := keys.has("term")
 	if isTermQuery {
 		var rv TermQuery
 		err := util.UnmarshalJSON(input, &rv)
@@ -193,10 +196,10 @@ func ParseQuery(input []byte) (Query, error) {
 		}
 		return &rv, nil
 	}
-	_, hasMust := tmp["must"]
-	_, hasShould := tmp["should"]
-	_, hasMustNot := tmp["must_not"]
-	_, hasFilter := tmp["filter"]
+	hasMust := keys.has("must")
+	hasShould := keys.has("should")
+	hasMustNot := keys.has("must_not")
+	hasFilter := keys.has("filter")
 	if hasMust || hasShould || hasMustNot || hasFilter {
 		var rv BooleanQuery
 		err := util.UnmarshalJSON(input, &rv)
@@ -205,7 +208,7 @@ func ParseQuery(input []byte) (Query, error) {
 		}
 		return &rv, nil
 	}
-	_, hasConjuncts := tmp["conjuncts"]
+	hasConjuncts := keys.has("conjuncts")
 	if hasConjuncts {
 		var rv ConjunctionQuery
 		err := util.UnmarshalJSON(input, &rv)
@@ -214,7 +217,7 @@ func ParseQuery(input []byte) (Query, error) {
 		}
 		return &rv, nil
 	}
-	_, hasDisjuncts := tmp["disjuncts"]
+	hasDisjuncts := keys.has("disjuncts")
 	if hasDisjuncts {
 		var rv DisjunctionQuery
 		err := util.UnmarshalJSON(input, &rv)
@@ -224,7 +227,7 @@ func ParseQuery(input []byte) (Query, error) {
 		return &rv, nil
 	}
 
-	_, hasSyntaxQuery := tmp["query"]
+	hasSyntaxQuery := keys.has("query")
 	if hasSyntaxQuery {
 		var rv QueryStringQuery
 		err := util.UnmarshalJSON(input, &rv)
@@ -233,8 +236,8 @@ func ParseQuery(input []byte) (Query, error) {
 		}
 		return &rv, nil
 	}
-	_, hasMin := tmp["min"].(float64)
-	_, hasMax := tmp["max"].(float64)
+	hasMin := keys.kind("min") == jsontext.KindNumber
+	hasMax := keys.kind("max") == jsontext.KindNumber
 	if hasMin || hasMax {
 		var rv NumericRangeQuery
 		err := util.UnmarshalJSON(input, &rv)
@@ -243,8 +246,8 @@ func ParseQuery(input []byte) (Query, error) {
 		}
 		return &rv, nil
 	}
-	_, hasMinStr := tmp["min"].(string)
-	_, hasMaxStr := tmp["max"].(string)
+	hasMinStr := keys.kind("min") == jsontext.KindString
+	hasMaxStr := keys.kind("max") == jsontext.KindString
 	if hasMinStr || hasMaxStr {
 		var rv TermRangeQuery
 		err := util.UnmarshalJSON(input, &rv)
@@ -253,8 +256,8 @@ func ParseQuery(input []byte) (Query, error) {
 		}
 		return &rv, nil
 	}
-	_, hasStart := tmp["start"]
-	_, hasEnd := tmp["end"]
+	hasStart := keys.has("start")
+	hasEnd := keys.has("end")
 	if hasStart || hasEnd {
 		var rv DateRangeStringQuery
 		err := util.UnmarshalJSON(input, &rv)
@@ -263,7 +266,7 @@ func ParseQuery(input []byte) (Query, error) {
 		}
 		return &rv, nil
 	}
-	_, hasPrefix := tmp["prefix"]
+	hasPrefix := keys.has("prefix")
 	if hasPrefix {
 		var rv PrefixQuery
 		err := util.UnmarshalJSON(input, &rv)
@@ -272,7 +275,7 @@ func ParseQuery(input []byte) (Query, error) {
 		}
 		return &rv, nil
 	}
-	_, hasRegexp := tmp["regexp"]
+	hasRegexp := keys.has("regexp")
 	if hasRegexp {
 		var rv RegexpQuery
 		err := util.UnmarshalJSON(input, &rv)
@@ -281,7 +284,7 @@ func ParseQuery(input []byte) (Query, error) {
 		}
 		return &rv, nil
 	}
-	_, hasWildcard := tmp["wildcard"]
+	hasWildcard := keys.has("wildcard")
 	if hasWildcard {
 		var rv WildcardQuery
 		err := util.UnmarshalJSON(input, &rv)
@@ -290,7 +293,7 @@ func ParseQuery(input []byte) (Query, error) {
 		}
 		return &rv, nil
 	}
-	_, hasMatchAll := tmp["match_all"]
+	hasMatchAll := keys.has("match_all")
 	if hasMatchAll {
 		var rv MatchAllQuery
 		err := util.UnmarshalJSON(input, &rv)
@@ -299,7 +302,7 @@ func ParseQuery(input []byte) (Query, error) {
 		}
 		return &rv, nil
 	}
-	_, hasMatchNone := tmp["match_none"]
+	hasMatchNone := keys.has("match_none")
 	if hasMatchNone {
 		var rv MatchNoneQuery
 		err := util.UnmarshalJSON(input, &rv)
@@ -308,21 +311,21 @@ func ParseQuery(input []byte) (Query, error) {
 		}
 		return &rv, nil
 	}
-	_, hasCustomFilter := tmp["custom_filter"]
+	hasCustomFilter := keys.has("custom_filter")
 	if hasCustomFilter {
 		if CustomFilterQueryParser == nil {
 			return nil, fmt.Errorf("custom filter query parser is not registered")
 		}
 		return CustomFilterQueryParser(input)
 	}
-	_, hasCustomScore := tmp["custom_score"]
+	hasCustomScore := keys.has("custom_score")
 	if hasCustomScore {
 		if CustomScoreQueryParser == nil {
 			return nil, fmt.Errorf("custom score query parser is not registered")
 		}
 		return CustomScoreQueryParser(input)
 	}
-	_, hasDocIds := tmp["ids"]
+	hasDocIds := keys.has("ids")
 	if hasDocIds {
 		var rv DocIDQuery
 		err := util.UnmarshalJSON(input, &rv)
@@ -331,7 +334,7 @@ func ParseQuery(input []byte) (Query, error) {
 		}
 		return &rv, nil
 	}
-	_, hasBool := tmp["bool"]
+	hasBool := keys.has("bool")
 	if hasBool {
 		var rv BoolFieldQuery
 		err := util.UnmarshalJSON(input, &rv)
@@ -340,8 +343,8 @@ func ParseQuery(input []byte) (Query, error) {
 		}
 		return &rv, nil
 	}
-	_, hasTopLeft := tmp["top_left"]
-	_, hasBottomRight := tmp["bottom_right"]
+	hasTopLeft := keys.has("top_left")
+	hasBottomRight := keys.has("bottom_right")
 	if hasTopLeft && hasBottomRight {
 		var rv GeoBoundingBoxQuery
 		err := util.UnmarshalJSON(input, &rv)
@@ -350,7 +353,7 @@ func ParseQuery(input []byte) (Query, error) {
 		}
 		return &rv, nil
 	}
-	_, hasDistance := tmp["distance"]
+	hasDistance := keys.has("distance")
 	if hasDistance {
 		var rv GeoDistanceQuery
 		err := util.UnmarshalJSON(input, &rv)
@@ -359,7 +362,7 @@ func ParseQuery(input []byte) (Query, error) {
 		}
 		return &rv, nil
 	}
-	_, hasPoints := tmp["polygon_points"]
+	hasPoints := keys.has("polygon_points")
 	if hasPoints {
 		var rv GeoBoundingPolygonQuery
 		err := util.UnmarshalJSON(input, &rv)
@@ -369,7 +372,7 @@ func ParseQuery(input []byte) (Query, error) {
 		return &rv, nil
 	}
 
-	_, hasGeo := tmp["geometry"]
+	hasGeo := keys.has("geometry")
 	if hasGeo {
 		var rv GeoShapeQuery
 		err := util.UnmarshalJSON(input, &rv)
@@ -379,7 +382,7 @@ func ParseQuery(input []byte) (Query, error) {
 		return &rv, nil
 	}
 
-	_, hasGeo = tmp["geometry_v2"]
+	hasGeo = keys.has("geometry_v2")
 	if hasGeo {
 		var rv GeoShapeV2Query
 		err := util.UnmarshalJSON(input, &rv)
@@ -389,7 +392,7 @@ func ParseQuery(input []byte) (Query, error) {
 		return &rv, nil
 	}
 
-	_, hasCIDR := tmp["cidr"]
+	hasCIDR := keys.has("cidr")
 	if hasCIDR {
 		var rv IPRangeQuery
 		err := util.UnmarshalJSON(input, &rv)
