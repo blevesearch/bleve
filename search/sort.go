@@ -519,9 +519,9 @@ func (s *SortField) MarshalJSON() ([]byte, error) {
 		s.Mode == SortFieldDefault &&
 		s.Type == SortFieldAuto {
 		if s.Desc {
-			return json.Marshal("-" + s.Field)
+			return util.MarshalJSON("-" + s.Field)
 		}
-		return json.Marshal(s.Field)
+		return util.MarshalJSON(s.Field)
 	}
 	sfm := map[string]interface{}{
 		"by":    "field",
@@ -555,7 +555,7 @@ func (s *SortField) MarshalJSON() ([]byte, error) {
 		}
 	}
 
-	return json.Marshal(sfm)
+	return util.MarshalJSON(sfm)
 }
 
 func (s *SortField) Copy() SearchSort {
@@ -607,9 +607,9 @@ func (s *SortDocID) RequiresFields() []string { return nil }
 
 func (s *SortDocID) MarshalJSON() ([]byte, error) {
 	if s.Desc {
-		return json.Marshal("-_id")
+		return util.MarshalJSON("-_id")
 	}
-	return json.Marshal("_id")
+	return util.MarshalJSON("_id")
 }
 
 func (s *SortDocID) Copy() SearchSort {
@@ -656,9 +656,9 @@ func (s *SortScore) RequiresFields() []string { return nil }
 
 func (s *SortScore) MarshalJSON() ([]byte, error) {
 	if s.Desc {
-		return json.Marshal("-_score")
+		return util.MarshalJSON("-_score")
 	}
-	return json.Marshal("_score")
+	return util.MarshalJSON("_score")
 }
 
 func (s *SortScore) Copy() SearchSort {
@@ -795,7 +795,7 @@ func (s *SortGeoDistance) MarshalJSON() ([]byte, error) {
 		sfm["desc"] = true
 	}
 
-	return json.Marshal(sfm)
+	return util.MarshalJSON(sfm)
 }
 
 func (s *SortGeoDistance) Copy() SearchSort {

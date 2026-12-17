@@ -17,7 +17,6 @@ package scorch
 import (
 	"bytes"
 	"encoding/binary"
-	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -780,7 +779,7 @@ func prepareBoltSnapshot(snapshot *IndexSnapshot, tx *util.BoltTxImpl, path stri
 
 		// store segment stats
 		if segmentSnapshot.stats != nil {
-			statsBytes, err := json.Marshal(segmentSnapshot.stats.Fetch())
+			statsBytes, err := util.MarshalJSON(segmentSnapshot.stats.Fetch())
 			if err != nil {
 				return nil, nil, err
 			}
@@ -792,7 +791,7 @@ func prepareBoltSnapshot(snapshot *IndexSnapshot, tx *util.BoltTxImpl, path stri
 
 		// store updated field info
 		if segmentSnapshot.updatedFields != nil {
-			updatedFieldsBytes, err := json.Marshal(segmentSnapshot.updatedFields)
+			updatedFieldsBytes, err := util.MarshalJSON(segmentSnapshot.updatedFields)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -811,7 +810,7 @@ func prepareBoltSnapshot(snapshot *IndexSnapshot, tx *util.BoltTxImpl, path stri
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
-	idsBytes, err := json.Marshal(ids)
+	idsBytes, err := util.MarshalJSON(ids)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1136,7 +1135,7 @@ func (s *Scorch) loadSegment(segmentBucket *util.BoltBucketImpl, reader util.Fil
 	}
 	if statBytes != nil {
 		var statsMap map[string]map[string]uint64
-		err := json.Unmarshal(statBytes, &statsMap)
+		err := util.UnmarshalJSON(statBytes, &statsMap)
 		if err != nil {
 			_ = seg.Close()
 			return nil, fmt.Errorf("error reading stat bytes: %v", err)
@@ -1150,7 +1149,7 @@ func (s *Scorch) loadSegment(segmentBucket *util.BoltBucketImpl, reader util.Fil
 	}
 	if updatedFieldBytes != nil {
 		var updatedFields map[string]*index.UpdateFieldInfo
-		err = json.Unmarshal(updatedFieldBytes, &updatedFields)
+		err = util.UnmarshalJSON(updatedFieldBytes, &updatedFields)
 		if err != nil {
 			_ = seg.Close()
 			return nil, fmt.Errorf("error reading updated field bytes: %v", err)
@@ -1195,7 +1194,7 @@ func (s *Scorch) boltFileWriterIDsInUse() (map[string]struct{}, error) {
 			}
 			if idsBytes != nil {
 				var ids []string
-				if err := json.Unmarshal(idsBytes, &ids); err != nil {
+				if err := util.UnmarshalJSON(idsBytes, &ids); err != nil {
 					return err
 				}
 				for _, id := range ids {

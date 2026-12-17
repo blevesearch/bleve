@@ -123,6 +123,14 @@ func ParsePreSearchData(input []byte) (map[string]interface{}, error) {
 	return rv, nil
 }
 
+func isJSONNumber(v json.RawMessage) bool {
+	return len(v) > 0 && (v[0] == '-' || (v[0] >= '0' && v[0] <= '9'))
+}
+
+func isJSONString(v json.RawMessage) bool {
+	return len(v) > 0 && v[0] == '"'
+}
+
 // ParseQuery deserializes a JSON representation of
 // a Query object.
 func ParseQuery(input []byte) (Query, error) {
@@ -131,7 +139,9 @@ func ParseQuery(input []byte) (Query, error) {
 		return NewMatchNoneQuery(), nil
 	}
 
-	var tmp map[string]interface{}
+	// only the top-level keys (and whether min/max are numbers or strings)
+	// are needed to pick the query type, so leave the values undecoded
+	var tmp map[string]json.RawMessage
 	err := util.UnmarshalJSON(input, &tmp)
 	if err != nil {
 		return nil, err
@@ -233,8 +243,8 @@ func ParseQuery(input []byte) (Query, error) {
 		}
 		return &rv, nil
 	}
-	_, hasMin := tmp["min"].(float64)
-	_, hasMax := tmp["max"].(float64)
+	hasMin := isJSONNumber(tmp["min"])
+	hasMax := isJSONNumber(tmp["max"])
 	if hasMin || hasMax {
 		var rv NumericRangeQuery
 		err := util.UnmarshalJSON(input, &rv)
@@ -243,8 +253,8 @@ func ParseQuery(input []byte) (Query, error) {
 		}
 		return &rv, nil
 	}
-	_, hasMinStr := tmp["min"].(string)
-	_, hasMaxStr := tmp["max"].(string)
+	hasMinStr := isJSONString(tmp["min"])
+	hasMaxStr := isJSONString(tmp["max"])
 	if hasMinStr || hasMaxStr {
 		var rv TermRangeQuery
 		err := util.UnmarshalJSON(input, &rv)

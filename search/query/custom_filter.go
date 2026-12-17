@@ -16,12 +16,12 @@ package query
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 
 	"github.com/blevesearch/bleve/v2/mapping"
 	"github.com/blevesearch/bleve/v2/search"
 	"github.com/blevesearch/bleve/v2/search/searcher"
+	"github.com/blevesearch/bleve/v2/util"
 	index "github.com/blevesearch/bleve_index_api"
 )
 
@@ -120,7 +120,7 @@ func (q *CustomFilterQuery) MarshalJSON() ([]byte, error) {
 	if len(q.Fields) > 0 {
 		inner["fields"] = q.Fields
 	}
-	return json.Marshal(map[string]interface{}{
+	return util.MarshalJSON(map[string]interface{}{
 		"custom_filter": inner,
 	})
 }

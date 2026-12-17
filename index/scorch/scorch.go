@@ -1283,7 +1283,7 @@ func (s *Scorch) updateBolt(fieldInfo map[string]*index.UpdateFieldInfo, mapping
 						return fmt.Errorf("error getting updated field bytes: %v", err)
 					}
 					if updatedFieldBytes != nil {
-						err = json.Unmarshal(updatedFieldBytes, &updatedFields)
+						err = util.UnmarshalJSON(updatedFieldBytes, &updatedFields)
 						if err != nil {
 							return fmt.Errorf("error reading updated field bytes: %v", err)
 						}
@@ -1302,7 +1302,7 @@ func (s *Scorch) updateBolt(fieldInfo map[string]*index.UpdateFieldInfo, mapping
 					} else {
 						updatedFields = fieldInfo
 					}
-					buf, err := json.Marshal(updatedFields)
+					buf, err := util.MarshalJSON(updatedFields)
 					if err != nil {
 						return err
 					}
