@@ -1,6 +1,6 @@
 module github.com/blevesearch/bleve/v2
 
-go 1.25.0
+go 1.27
 
 require (
 	github.com/RoaringBitmap/roaring/v2 v2.14.5
