@@ -1052,3 +1052,24 @@ func TestExtractFields(t *testing.T) {
 		}
 	}
 }
+
+func TestParseQueryRangeKind(t *testing.T) {
+	tests := []struct {
+		input string
+		want  Query
+	}{
+		{`{"min" :  5 ,"field":"f"}`, &NumericRangeQuery{}},
+		{`{"max":-1.5,"field":"f"}`, &NumericRangeQuery{}},
+		{"{\"min\":\n\t\"a\",\"field\":\"f\"}", &TermRangeQuery{}},
+		{`{"min":null,"max":"z","field":"f"}`, &TermRangeQuery{}},
+	}
+	for _, test := range tests {
+		q, err := ParseQuery([]byte(test.input))
+		if err != nil {
+			t.Fatalf("%s: %v", test.input, err)
+		}
+		if reflect.TypeOf(q) != reflect.TypeOf(test.want) {
+			t.Errorf("%s: got %T, want %T", test.input, q, test.want)
+		}
+	}
+}
