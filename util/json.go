@@ -28,12 +28,10 @@ var jsonOptions = jsonv2.JoinOptions(
 	json.ReportErrorsWithLegacySemantics(false),
 )
 
-// Should only be overwritten during process init()'ialization.
-var (
-	MarshalJSON = func(v any) ([]byte, error) {
-		return jsonv2.Marshal(v, jsonOptions)
-	}
-	UnmarshalJSON = func(data []byte, v any) error {
-		return jsonv2.Unmarshal(data, v, jsonOptions)
-	}
-)
+func MarshalJSON(v any) ([]byte, error) {
+	return jsonv2.Marshal(v, jsonOptions)
+}
+
+func UnmarshalJSON(data []byte, v any) error {
+	return jsonv2.Unmarshal(data, v, jsonOptions)
+}
