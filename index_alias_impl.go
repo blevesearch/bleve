@@ -217,6 +217,7 @@ func (i *indexAliasImpl) SearchInContext(ctx context.Context, req *SearchRequest
 			knn:      requestHasKNN(req),
 			synonyms: !isMatchNoneQuery(req.Query),
 			bm25:     bm25PreSearch,
+			mlt:      query.HasMoreLikeThisQuery(req.Query),
 		}
 		return preSearchDataSearch(ctx, req, flags, i.indexes...)
 	}
@@ -262,6 +263,10 @@ func (i *indexAliasImpl) SearchInContext(ctx context.Context, req *SearchRequest
 		}
 	}
 
+	if req.RewriteOnly {
+		return i.rewriteOnly(ctx, req)
+	}
+
 	// at this stage we know we have multiple indexes
 	// check if preSearchData needs to be gathered from all indexes
 	// before executing the query
@@ -279,6 +284,10 @@ func (i *indexAliasImpl) SearchInContext(ctx context.Context, req *SearchRequest
 	// This variable is left nil if we have to send the knn hits to leaf
 	// indexes again, else contains the knn hits if not required.
 	var fusionKnnHits search.DocumentMatchCollection
+	// rewritten is the query with its more_like_this nodes substituted
+	// after preSearch, which the members search; req keeps the caller's
+	// query
+	var rewritten query.Query
 	flags, err := preSearchRequired(ctx, req, i.mapping)
 	if err != nil {
 		return nil, err
@@ -299,6 +308,10 @@ func (i *indexAliasImpl) SearchInContext(ctx context.Context, req *SearchRequest
 		// finalize the preSearch result now
 		finalizePreSearchResult(req, flags, preSearchResult)
 
+		if flags.mlt {
+			rewritten = rewriteMoreLikeThis(req.Query, mltStatsOf(preSearchResult), mltRewriteOptions(req, i.mapping))
+		}
+
 		// if there are no errors, then merge the data in the preSearch result
 		// and construct the preSearchData to be used in the actual search
 		// if the request is satisfied by the preSearch result, then we can
@@ -317,11 +330,15 @@ func (i *indexAliasImpl) SearchInContext(ctx context.Context, req *SearchRequest
 
 	// check if search result was generated as part of preSearch itself
 	if sr == nil {
-		multiSearchParams := &multiSearchParams{preSearchData, rescorer, fusionKnnHits}
+		multiSearchParams := &multiSearchParams{preSearchData, rescorer, fusionKnnHits, rewritten}
 		sr, err = MultiSearch(ctx, req, multiSearchParams, i.indexes...)
 		if err != nil {
 			return nil, err
 		}
+	}
+	// with explain, the query that ran is returned as well
+	if req.Explain && rewritten != nil {
+		sr.RewrittenQuery = &RewrittenQuery{Query: rewritten}
 	}
 	sr.Took += preSearchDuration
 	return sr, nil
@@ -621,6 +638,7 @@ type preSearchFlags struct {
 	knn      bool
 	synonyms bool
 	bm25     bool // needs presearch for this too
+	mlt      bool // more_like_this nodes need their term stats gathered first
 }
 
 func isBM25Enabled(m mapping.IndexMapping) bool {
@@ -665,11 +683,16 @@ func preSearchRequired(ctx context.Context, req *SearchRequest, m mapping.IndexM
 		}
 	}
 
-	if knn || synonyms || bm25 {
+	// more_like_this nodes can only be resolved by the index holding the
+	// source document, so their term stats are gathered in preSearch
+	mlt := query.HasMoreLikeThisQuery(req.Query)
+
+	if knn || synonyms || bm25 || mlt {
 		return &preSearchFlags{
 			knn:      knn,
 			synonyms: synonyms,
 			bm25:     bm25,
+			mlt:      mlt,
 		}, nil
 	}
 	return nil, nil
@@ -679,7 +702,7 @@ func preSearch(ctx context.Context, req *SearchRequest, flags *preSearchFlags, i
 	// create a dummy request with a match none query
 	// since we only care about the preSearchData in PreSearch
 	dummyQuery := req.Query
-	if !flags.bm25 && !flags.synonyms {
+	if !flags.bm25 && !flags.synonyms && !flags.mlt {
 		// create a dummy request with a match none query
 		// since we only care about the preSearchData in PreSearch
 		dummyQuery = query.NewMatchNoneQuery()
@@ -808,6 +831,14 @@ func constructPreSearchData(req *SearchRequest, flags *preSearchFlags,
 	}
 	if flags.bm25 {
 		mergedOut = constructBM25PreSearchData(mergedOut, preSearchResult, indexes)
+	}
+	if flags.mlt {
+		// the stats went into the rewritten query; the key alone tells a
+		// member that this is the second phase, which an empty map does
+		// not once it is serialized
+		for _, index := range indexes {
+			mergedOut[index.Name()][search.MLTPreSearchDataKey] = true
+		}
 	}
 	return mergedOut, nil
 }
@@ -953,6 +984,11 @@ func redistributePreSearchData(req *SearchRequest, indexes []Index) (map[string]
 			rv[index.Name()][search.BM25PreSearchDataKey] = bm25Data
 		}
 	}
+	if mltDone, ok := req.PreSearchData[search.MLTPreSearchDataKey].(bool); ok && mltDone {
+		for _, index := range indexes {
+			rv[index.Name()][search.MLTPreSearchDataKey] = true
+		}
+	}
 	return rv, nil
 }
 
@@ -995,6 +1031,9 @@ type multiSearchParams struct {
 	preSearchData map[string]map[string]interface{}
 	rescorer      *rescorer
 	fusionKnnHits search.DocumentMatchCollection
+	// query, when set, is what the members search in place of the
+	// request's query: the one with the more_like_this nodes rewritten
+	query query.Query
 }
 
 // MultiSearch executes a SearchRequest across multiple Index objects,
@@ -1006,10 +1045,12 @@ func MultiSearch(ctx context.Context, req *SearchRequest, params *multiSearchPar
 	var preSearchData map[string]map[string]interface{}
 	var rescorer *rescorer
 	var fusionKnnHits search.DocumentMatchCollection
+	var childQuery query.Query
 	if params != nil {
 		preSearchData = params.preSearchData
 		rescorer = params.rescorer
 		fusionKnnHits = params.fusionKnnHits
+		childQuery = params.query
 	}
 
 	var reverseQueryExecution bool
@@ -1036,7 +1077,11 @@ func MultiSearch(ctx context.Context, req *SearchRequest, params *multiSearchPar
 		if preSearchData != nil {
 			payload = preSearchData[in.Name()]
 		}
-		go searchChildIndex(in, createChildSearchRequest(req, payload))
+		childReq := createChildSearchRequest(req, payload)
+		if childQuery != nil {
+			childReq.Query = childQuery
+		}
+		go searchChildIndex(in, childReq)
 	}
 
 	// on another go routine, close after finished
