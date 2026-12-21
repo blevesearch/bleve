@@ -197,8 +197,6 @@ func copySearchRequest(req *SearchRequest, preSearchData map[string]interface{})
 		Score:            req.Score,
 		SearchAfter:      req.SearchAfter,
 		SearchBefore:     req.SearchBefore,
-		RewriteOnly:      req.RewriteOnly,
-		Notes:            req.Notes,
 		PreSearchData:    preSearchData,
 	}
 	return &rv
@@ -231,10 +229,6 @@ func validateAndDistributeKNNHits(knnHits []*search.DocumentMatch, indexes []Ind
 }
 
 func isKNNrequestSatisfiedByPreSearch(req *SearchRequest) bool {
-	return false
-}
-
-func knnFiltersContainMoreLikeThis(req *SearchRequest) bool {
 	return false
 }
 

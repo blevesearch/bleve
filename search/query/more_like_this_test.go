@@ -17,6 +17,7 @@ package query
 import (
 	"encoding/json"
 	"math"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -161,6 +162,39 @@ func TestMoreLikeThisQueryMarshalRoundTrip(t *testing.T) {
 	}
 }
 
+func TestMoreLikeThisQueryJSONShape(t *testing.T) {
+	for want, q := range map[string]*MoreLikeThisQuery{
+		`{"more_like_this":{"fields":["f"],"like_ids":["a"],"min_term_freq":1,"min_doc_freq":1,"max_query_terms":25,"min":"30%"}}`: NewMoreLikeThisQuery([]string{"f"}, []string{"a"}),
+		`{"more_like_this":{"min_term_freq":2,"min_doc_freq":0,"max_query_terms":5,"min":3,"boost_terms":1.5,"boost":2,"like_text":{"f":"x"}}}`: func() *MoreLikeThisQuery {
+			q := &MoreLikeThisQuery{LikeTextByField: map[string]string{"f": "x"}, MinTermFreq: 2, MaxQueryTerms: 5, BoostTerms: 1.5}
+			q.SetMin(3)
+			q.SetBoost(2)
+			return q
+		}(),
+		`{"more_like_this":{"fields":["f"],"min_term_freq":1,"min_doc_freq":1,"max_query_terms":25,"min":"30%","like_text":"x y"}}`: func() *MoreLikeThisQuery {
+			q := NewMoreLikeThisQuery([]string{"f"}, nil)
+			q.LikeText = "x y"
+			return q
+		}(),
+	} {
+		got, err := json.Marshal(q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != want {
+			t.Errorf("expected %s, got %s", want, got)
+		}
+		// and it parses back to the same query
+		back, err := ParseQuery(got)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(back, Query(q)) {
+			t.Errorf("round trip of %s: expected %+v, got %+v", want, q, back)
+		}
+	}
+}
+
 func TestMoreLikeThisQueryValidate(t *testing.T) {
 	cases := map[string]*MoreLikeThisQuery{
 		"no fields":            {LikeIDs: []string{"a"}, MaxQueryTerms: 1},
@@ -208,21 +242,25 @@ func TestMinShouldMatch(t *testing.T) {
 		{"0", 5, 0},
 	}
 	for _, c := range cases {
-		if got := c.min.Resolve(c.terms); got != c.want {
-			t.Errorf("Resolve(%q, %d): expected %v, got %v", c.min, c.terms, c.want, got)
+		if got := c.min.resolve(c.terms); got != c.want {
+			t.Errorf("resolve(%q, %d): expected %v, got %v", c.min, c.terms, c.want, got)
 		}
 	}
 	for _, bad := range []MinShouldMatch{"-1", "101%", "x", "%", "NaN", "Inf", "NaN%", "1.5"} {
 		if err := bad.Validate(); err == nil {
 			t.Errorf("expected %q to be refused", bad)
 		}
+		// a value that was not validated still resolves within the terms
+		if got := bad.resolve(5); !(got >= 0 && got <= 5) {
+			t.Errorf("resolve(%q, 5): expected a value between 0 and 5, got %v", bad, got)
+		}
 	}
 	// percentages round down exactly, whatever the term count
 	for pct := 0; pct <= 100; pct++ {
 		for n := 1; n <= 200; n++ {
 			m := MinShouldMatch(strconv.Itoa(pct) + "%")
-			if got, want := m.Resolve(n), float64(pct*n/100); got != want {
-				t.Fatalf("Resolve(%q, %d): expected %v, got %v", m, n, want, got)
+			if got, want := m.resolve(n), float64(pct*n/100); got != want {
+				t.Fatalf("resolve(%q, %d): expected %v, got %v", m, n, want, got)
 			}
 		}
 	}
@@ -255,14 +293,16 @@ func mltStats(docCount uint64, terms ...*search.MLTTermStat) *search.MLTStats {
 	return &search.MLTStats{Terms: terms}
 }
 
+// rewriteStats is what an index of 1000 documents reports for the source
+// document d1
 func rewriteStats() *search.MLTStats {
-	return mltStats(1000,
+	return &search.MLTStats{SourceDocs: []*search.MLTSourceDoc{{ID: "d1", Terms: mltStats(1000,
 		&search.MLTTermStat{Field: "f", Term: "hotel", TF: 1, DF: 900},
-		&search.MLTTermStat{Field: "f", Term: "harbourfront", TF: 1, DF: 2, Sources: []string{"d1"}},
+		&search.MLTTermStat{Field: "f", Term: "harbourfront", TF: 1, DF: 2},
 		&search.MLTTermStat{Field: "f", Term: "pool", TF: 1, DF: 14},
 		&search.MLTTermStat{Field: "f", Term: "boutique", TF: 1, DF: 4},
 		&search.MLTTermStat{Field: "f", Term: "typo", TF: 1, DF: 0},
-	)
+	).Terms}}}
 }
 
 func rewrittenDisjunction(t *testing.T, rewritten Query) *DisjunctionQuery {
@@ -287,7 +327,7 @@ func TestMoreLikeThisQueryRewrite(t *testing.T) {
 	q.MaxQueryTerms = 3
 	q.SetMin(5) // larger than the number of terms: must be clamped
 
-	rewritten := q.Rewrite(rewriteStats(), RewriteOptions{})
+	rewritten := q.Rewrite(rewriteStats(), MLTRewriteOptions{})
 	disj := rewrittenDisjunction(t, rewritten)
 	// hotel is the most common term and typo has df 0; with max 3 the
 	// rarest three remain, rarest first
@@ -332,7 +372,7 @@ func TestMoreLikeThisQueryRewriteBoosts(t *testing.T) {
 
 	// the query boost alone applies to every term
 	q.SetBoost(2)
-	disj := rewrittenDisjunction(t, q.Rewrite(rewriteStats(), RewriteOptions{}))
+	disj := rewrittenDisjunction(t, q.Rewrite(rewriteStats(), MLTRewriteOptions{}))
 	for i, d := range disj.Disjuncts {
 		if b := d.(*TermQuery).Boost(); b != 2 {
 			t.Errorf("disjunct %d: expected the query boost 2, got %v", i, b)
@@ -342,7 +382,7 @@ func TestMoreLikeThisQueryRewriteBoosts(t *testing.T) {
 	// boost_terms boosts by the weight relative to the best term, times
 	// the factor and the query boost
 	q.BoostTerms = 3
-	disj = rewrittenDisjunction(t, q.Rewrite(rewriteStats(), RewriteOptions{}))
+	disj = rewrittenDisjunction(t, q.Rewrite(rewriteStats(), MLTRewriteOptions{}))
 	first := disj.Disjuncts[0].(*TermQuery)
 	last := disj.Disjuncts[2].(*TermQuery)
 	if math.Abs(first.Boost()-6) > 1e-9 {
@@ -357,7 +397,7 @@ func TestMoreLikeThisQueryRewriteBoosts(t *testing.T) {
 	}
 
 	// the BM25 idf ranks the same way here
-	disj = rewrittenDisjunction(t, q.Rewrite(rewriteStats(), RewriteOptions{BM25: true}))
+	disj = rewrittenDisjunction(t, q.Rewrite(rewriteStats(), MLTRewriteOptions{BM25: true}))
 	if disj.Disjuncts[0].(*TermQuery).Term != "harbourfront" {
 		t.Errorf("expected the rarest term first with bm25 idf, got %s", disj.Disjuncts[0].(*TermQuery).Term)
 	}
@@ -366,17 +406,17 @@ func TestMoreLikeThisQueryRewriteBoosts(t *testing.T) {
 func TestMoreLikeThisQueryRewriteMinPercent(t *testing.T) {
 	q := NewMoreLikeThisQuery([]string{"f"}, []string{"d1"})
 	// four terms survive (typo has df 0); the default 30% of 4 is 1
-	disj := rewrittenDisjunction(t, q.Rewrite(rewriteStats(), RewriteOptions{}))
+	disj := rewrittenDisjunction(t, q.Rewrite(rewriteStats(), MLTRewriteOptions{}))
 	if len(disj.Disjuncts) != 4 || disj.Min != 1 {
 		t.Errorf("expected 4 terms with min 1 by default, got %d terms with min %v", len(disj.Disjuncts), disj.Min)
 	}
 	q.SetMinPercent(75)
-	disj = rewrittenDisjunction(t, q.Rewrite(rewriteStats(), RewriteOptions{}))
+	disj = rewrittenDisjunction(t, q.Rewrite(rewriteStats(), MLTRewriteOptions{}))
 	if disj.Min != 3 {
 		t.Errorf("expected 75%% of 4 to resolve to 3, got %v", disj.Min)
 	}
 	q.SetMin(0)
-	disj = rewrittenDisjunction(t, q.Rewrite(rewriteStats(), RewriteOptions{}))
+	disj = rewrittenDisjunction(t, q.Rewrite(rewriteStats(), MLTRewriteOptions{}))
 	if disj.Min != 0 {
 		t.Errorf("expected an explicit 0 to stay 0, got %v", disj.Min)
 	}
@@ -385,7 +425,7 @@ func TestMoreLikeThisQueryRewriteMinPercent(t *testing.T) {
 func TestMoreLikeThisQueryRewriteNotes(t *testing.T) {
 	q := NewMoreLikeThisQuery([]string{"f"}, []string{"d1"})
 	q.MaxQueryTerms = 2
-	disj := rewrittenDisjunction(t, q.Rewrite(rewriteStats(), RewriteOptions{Notes: true}))
+	disj := rewrittenDisjunction(t, q.Rewrite(rewriteStats(), MLTRewriteOptions{Notes: true}))
 
 	var termNotes MLTTermNotes
 	tq := disj.Disjuncts[0].(*TermQuery)
@@ -410,7 +450,7 @@ func TestMoreLikeThisQueryRewriteNotes(t *testing.T) {
 
 	// the notes survive a JSON round trip of the rewritten query and are
 	// ignored by the parser
-	data, err := json.Marshal(q.Rewrite(rewriteStats(), RewriteOptions{Notes: true}))
+	data, err := json.Marshal(q.Rewrite(rewriteStats(), MLTRewriteOptions{Notes: true}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -438,7 +478,7 @@ func TestMoreLikeThisQueryRewriteFilters(t *testing.T) {
 	q.MinTermFreq = 2
 	q.MinDocFreq = 2
 
-	rewritten := q.Rewrite(stats, RewriteOptions{BM25: true})
+	rewritten := q.Rewrite(stats, MLTRewriteOptions{BM25: true})
 	// like_text has no source document to exclude: a bare disjunction
 	disj, ok := rewritten.(*DisjunctionQuery)
 	if !ok {
@@ -450,20 +490,30 @@ func TestMoreLikeThisQueryRewriteFilters(t *testing.T) {
 
 	// nothing left, or no stats at all, becomes match_none
 	q.MinTermFreq = 3
-	if _, ok := q.Rewrite(stats, RewriteOptions{}).(*MatchNoneQuery); !ok {
+	if _, ok := q.Rewrite(stats, MLTRewriteOptions{}).(*MatchNoneQuery); !ok {
 		t.Error("expected match_none when no term survives")
 	}
-	if _, ok := q.Rewrite(nil, RewriteOptions{}).(*MatchNoneQuery); !ok {
+	if _, ok := q.Rewrite(nil, MLTRewriteOptions{}).(*MatchNoneQuery); !ok {
 		t.Error("expected match_none without stats")
+	}
+
+	// a node that was not validated: thresholds below zero are ignored and
+	// a max_query_terms of zero or less means the default
+	for _, maxTerms := range []int{0, -3} {
+		lenient := &MoreLikeThisQuery{Fields: []string{"f"}, LikeText: "whatever",
+			MinTermFreq: -1, MinDocFreq: -1, MaxQueryTerms: maxTerms}
+		disj, ok := lenient.Rewrite(stats, MLTRewriteOptions{}).(*DisjunctionQuery)
+		if !ok || len(disj.Disjuncts) != 3 {
+			t.Errorf("max_query_terms %d: expected the three terms kept, got %#v", maxTerms, disj)
+		}
 	}
 }
 
-func TestMoreLikeThisStatsCandidates(t *testing.T) {
+func TestMoreLikeThisCandidates(t *testing.T) {
 	// the per-document form of one index: the same term in two source
 	// documents adds its frequencies up, keeps the index's df and
 	// document count, and lists the documents it came from
 	stats := &search.MLTStats{
-		FoundIDs: []string{"a", "b"},
 		SourceDocs: []*search.MLTSourceDoc{
 			{ID: "a", Terms: []*search.MLTTermStat{
 				{Field: "f", Term: "pool", TF: 3, DF: 4, DocCount: 10},
@@ -474,69 +524,125 @@ func TestMoreLikeThisStatsCandidates(t *testing.T) {
 			}},
 		},
 	}
-	candidates := stats.Candidates()
+	candidates := mltCandidates(stats, true)
 	if len(candidates) != 2 {
 		t.Fatalf("expected 2 candidates, got %+v", candidates)
 	}
-	if c := candidates[0]; c.Term != "pool" || c.TF != 5 || c.DF != 4 || c.DocCount != 10 ||
-		len(c.Sources) != 2 || c.Sources[0] != "a" || c.Sources[1] != "b" {
+	if c := candidates[0]; c.field != "f" || c.term != "pool" || c.tf != 5 || c.df != 4 || c.docCount != 10 ||
+		len(c.sources) != 2 || c.sources[0] != "a" || c.sources[1] != "b" {
 		t.Errorf("unexpected candidate %+v", c)
 	}
-	if c := candidates[1]; c.Term != "rooftop" || c.TF != 1 || len(c.Sources) != 1 || c.Sources[0] != "a" {
+	if c := candidates[1]; c.term != "rooftop" || c.tf != 1 || len(c.sources) != 1 || c.sources[0] != "a" {
 		t.Errorf("unexpected candidate %+v", c)
 	}
-	// the input is left untouched
-	if stats.SourceDocs[0].Terms[0].TF != 3 || stats.SourceDocs[0].Terms[0].Sources != nil {
-		t.Error("Candidates must not modify the source document stats")
+	// the input is left untouched, and the sources are only tracked for
+	// the notes
+	if stats.SourceDocs[0].Terms[0].TF != 3 {
+		t.Error("the source document stats must not be modified")
 	}
-	// the merged form is returned as is; nil is empty
-	merged := &search.MLTStats{Terms: candidates}
-	if got := merged.Candidates(); len(got) != 2 || got[0] != candidates[0] {
-		t.Error("expected the merged terms to be returned as they are")
+	if c := mltCandidates(stats, false)[0]; c.tf != 5 || c.sources != nil {
+		t.Errorf("expected no sources without notes, got %+v", c)
 	}
-	var none *search.MLTStats
-	if none.Candidates() != nil {
+	// the terms of a like_text have no source document; nil is empty
+	text := mltCandidates(&search.MLTStats{Terms: []*search.MLTTermStat{
+		{Field: "f", Term: "pool", TF: 2, DF: 4, DocCount: 10},
+	}}, true)
+	if len(text) != 1 || text[0].tf != 2 || text[0].sources != nil {
+		t.Errorf("unexpected like_text candidates %+v", text)
+	}
+	if mltCandidates(nil, true) != nil {
 		t.Error("expected no candidates from nil stats")
 	}
 }
 
-func TestMoreLikeThisStatsJSONRoundTrip(t *testing.T) {
-	stats := &search.MLTStats{
-		FoundIDs: []string{"a"},
-		SourceDocs: []*search.MLTSourceDoc{
-			{ID: "a", Terms: []*search.MLTTermStat{{Field: "f", Term: "pool", TF: 3, DF: 4, DocCount: 10}}},
-		},
+func TestMergeMLTStats(t *testing.T) {
+	term := func(name string, tf, df, n uint64) *search.MLTTermStat {
+		return &search.MLTTermStat{Field: "f", Term: name, TF: tf, DF: df, DocCount: n}
 	}
-	data, err := json.Marshal(map[string]*search.MLTStats{"0": stats})
-	if err != nil {
-		t.Fatal(err)
+	// termFigures is what the rewrite reads from the merged stats
+	type termFigures struct {
+		tf, df, docCount uint64
 	}
-	var back map[string]*search.MLTStats
-	if err := json.Unmarshal(data, &back); err != nil {
-		t.Fatal(err)
+	figures := func(stats *search.MLTStats) map[string]termFigures {
+		rv := make(map[string]termFigures)
+		for _, c := range mltCandidates(stats, false) {
+			rv[c.term] = termFigures{c.tf, c.df, c.docCount}
+		}
+		return rv
 	}
-	got := back["0"]
-	if got == nil || len(got.SourceDocs) != 1 || got.SourceDocs[0].ID != "a" ||
-		len(got.SourceDocs[0].Terms) != 1 || len(got.FoundIDs) != 1 {
-		t.Errorf("round trip mismatch: %s -> %+v", data, got)
-	}
-	if st := got.SourceDocs[0].Terms[0]; st.Term != "pool" || st.TF != 3 || st.DF != 4 || st.DocCount != 10 {
-		t.Errorf("round trip mismatch: %+v", st)
-	}
-}
 
-func TestMoreLikeThisIDF(t *testing.T) {
-	if got := mltIDF(false, 1000, 0); math.Abs(got-(1+math.Log(1000))) > 1e-9 {
-		t.Errorf("tf-idf idf for df 0: got %v", got)
+	// like_ids: member 1 holds a, member 2 holds a copy of a and b, member
+	// 3 holds neither
+	m1 := &search.MLTStats{SourceDocs: []*search.MLTSourceDoc{
+		{ID: "a", Terms: []*search.MLTTermStat{term("pool", 1, 4, 100), term("rooftop", 1, 2, 100)}},
+	}}
+	m2 := &search.MLTStats{SourceDocs: []*search.MLTSourceDoc{
+		{ID: "a", Terms: []*search.MLTTermStat{term("pool", 1, 6, 300), term("rooftop", 1, 3, 300)}},
+		{ID: "b", Terms: []*search.MLTTermStat{term("pool", 2, 6, 300), term("heated", 1, 9, 300)}},
+	}}
+	m3 := &search.MLTStats{}
+	want := map[string]termFigures{
+		// tf 1 (a, counted once) + 2 (b); df and N from both members
+		"pool": {3, 10, 400},
+		// only a has it, but both members hold a and both reported it
+		"rooftop": {1, 5, 400},
+		// only b has it, held by member 2 alone
+		"heated": {1, 9, 300},
 	}
-	if mltIDF(false, 1000, 1) <= mltIDF(false, 1000, 999) {
-		t.Error("tf-idf idf should decrease with df")
+	for name, order := range map[string][]*search.MLTStats{
+		"m1 m2 m3": {m1, m2, m3},
+		"m2 m1 m3": {m2, m1, m3},
+		"m3 m2 m1": {m3, nil, m2, m1},
+	} {
+		merged := MergeMLTStats(order)
+		if len(merged.SourceDocs) != 2 || merged.SourceDocs[0].ID != "a" || merged.SourceDocs[1].ID != "b" {
+			t.Fatalf("%s: expected the documents once each, in the order of their IDs, got %+v", name, merged)
+		}
+		if got := figures(merged); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: expected %+v, got %+v", name, want, got)
+		}
 	}
-	if mltIDF(true, 1000, 1) <= mltIDF(true, 1000, 999) {
-		t.Error("bm25 idf should decrease with df")
+
+	// the merged form of a nested alias is merged again the same way: a
+	// document it accounts for is not counted twice, its df and N count
+	// as one more contribution
+	inner := MergeMLTStats([]*search.MLTStats{m2, m3})
+	for name, order := range map[string][]*search.MLTStats{
+		"leaf then inner": {m1, inner},
+		"inner then leaf": {inner, m1},
+	} {
+		if got := figures(MergeMLTStats(order)); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: expected %+v, got %+v", name, want, got)
+		}
 	}
-	if mltIDF(false, 0, 0) != 0 || mltIDF(true, 0, 0) != 0 {
-		t.Error("idf of an empty index should be 0")
+
+	// a single member answering is passed through as it is, and no
+	// answer at all is empty stats
+	if MergeMLTStats([]*search.MLTStats{m3, m1, nil}) != m1 {
+		t.Error("expected the only contribution back")
+	}
+	if none := MergeMLTStats([]*search.MLTStats{m3, nil}); none == nil || len(none.SourceDocs)+len(none.Terms) != 0 {
+		t.Errorf("expected empty stats, got %+v", none)
+	}
+
+	// like_text: every member answers for the same terms; df and the
+	// document count add up to index-wide figures whatever the order. A
+	// member analyzing the text differently may report another tf: the
+	// largest one is kept, so that the order does not matter
+	t1 := &search.MLTStats{Terms: []*search.MLTTermStat{term("pool", 1, 4, 100)}}
+	t2 := &search.MLTStats{Terms: []*search.MLTTermStat{term("pool", 2, 6, 300)}}
+	for name, order := range map[string][]*search.MLTStats{"t1 t2": {t1, t2}, "t2 t1": {t2, t1}} {
+		merged := MergeMLTStats(order)
+		if len(merged.Terms) != 1 || len(merged.SourceDocs) != 0 {
+			t.Fatalf("%s: unexpected merged like_text stats %+v", name, merged)
+		}
+		if got := figures(merged)["pool"]; got != (termFigures{2, 10, 400}) {
+			t.Errorf("%s: unexpected like_text merge %+v", name, got)
+		}
+	}
+	// the contributions are left untouched
+	if t1.Terms[0].DF != 4 || m1.SourceDocs[0].Terms[0].DF != 4 {
+		t.Error("expected the contributions unmodified")
 	}
 }
 
@@ -600,6 +706,13 @@ func TestExtractAndReplaceMoreLikeThisQueries(t *testing.T) {
 	if n := len(ExtractMoreLikeThisQueries(tq)); n != 0 {
 		t.Errorf("expected no nodes in a term query, got %d", n)
 	}
+	if !HasMoreLikeThisQuery(tree) || !HasMoreLikeThisQuery(m1) ||
+		!HasMoreLikeThisQuery(NewCustomScoreQueryWithScorer(NewCustomFilterQueryWithFilter(m2, nil, nil, nil), nil, nil, nil)) {
+		t.Error("expected the nodes to be found wherever they sit in a tree")
+	}
+	if HasMoreLikeThisQuery(tq) || HasMoreLikeThisQuery(NewBooleanQuery([]Query{tq}, nil, nil)) || HasMoreLikeThisQuery(nil) {
+		t.Error("expected no node in a tree without one")
+	}
 
 	replaced, err := ReplaceMoreLikeThisQueries(tree, func(idx int, mlt *MoreLikeThisQuery) (Query, error) {
 		return NewMatchNoneQuery(), nil
@@ -607,8 +720,8 @@ func TestExtractAndReplaceMoreLikeThisQueries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := len(ExtractMoreLikeThisQueries(replaced)); n != 0 {
-		t.Errorf("expected every node replaced, still found %d", n)
+	if HasMoreLikeThisQuery(replaced) {
+		t.Error("expected every node replaced")
 	}
 	// the original tree is untouched and the untouched leaves are shared
 	if n := len(ExtractMoreLikeThisQueries(tree)); n != 2 {
@@ -621,6 +734,38 @@ func TestExtractAndReplaceMoreLikeThisQueries(t *testing.T) {
 	}
 	if conj.Conjuncts[1] != tq {
 		t.Error("expected the term query to be shared with the original tree")
+	}
+
+	// the members number the nodes with one walker and the alias substitutes
+	// them with the other: both must visit the same nodes in the same order
+	// under every compound query type
+	nodes := make([]*MoreLikeThisQuery, 9)
+	for n := range nodes {
+		nodes[n] = NewMoreLikeThisQuery([]string{"f"}, []string{strconv.Itoa(n)})
+	}
+	all := &BooleanQuery{
+		Must:    NewConjunctionQuery([]Query{nodes[0], tq, nodes[1]}),
+		Should:  NewDisjunctionQuery([]Query{nodes[2], NewBooleanQuery([]Query{nodes[3]}, nil, []Query{nodes[4]})}),
+		MustNot: NewCustomFilterQueryWithFilter(nodes[5], nil, nil, nil),
+		Filter:  NewCustomScoreQueryWithScorer(NewConjunctionQuery([]Query{nodes[6], nodes[7]}), nil, nil, nil),
+	}
+	all = NewBooleanQuery([]Query{all, nodes[8]}, nil, nil)
+	if got := ExtractMoreLikeThisQueries(all); !reflect.DeepEqual(got, nodes) {
+		t.Fatalf("expected the nine nodes in tree order, got %v", got)
+	}
+	var visited []*MoreLikeThisQuery
+	_, err = ReplaceMoreLikeThisQueries(all, func(idx int, mlt *MoreLikeThisQuery) (Query, error) {
+		if idx != len(visited) {
+			t.Errorf("expected position %d, got %d", len(visited), idx)
+		}
+		visited = append(visited, mlt)
+		return mlt, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(visited, nodes) {
+		t.Errorf("expected the replacement to visit the nodes in the same order, got %v", visited)
 	}
 }
 

@@ -788,17 +788,12 @@ func (i *indexImpl) SearchInContext(ctx context.Context, req *SearchRequest) (sr
 	// more_like_this nodes are resolved here, with this index's statistics;
 	// a request an alias already rewrote carries none
 	searchQuery := req.Query
-	rewritten := false
-	if nodes := query.ExtractMoreLikeThisQueries(req.Query); len(nodes) > 0 {
-		mltStats, err := collectMoreLikeThisStats(ctx, req, indexReader, i.m)
+	rewritten := query.HasMoreLikeThisQuery(req.Query)
+	if rewritten {
+		searchQuery, err = resolveMoreLikeThis(ctx, req, indexReader, i.m)
 		if err != nil {
 			return nil, err
 		}
-		searchQuery, err = rewriteMoreLikeThis(req.Query, mltStats, mltRewriteOptions(req, i.m))
-		if err != nil {
-			return nil, err
-		}
-		rewritten = true
 	}
 
 	// the caller only wants the query as it would run

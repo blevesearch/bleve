@@ -76,6 +76,50 @@ func forEachMLTIndexType(t *testing.T, test func(t *testing.T, newIndex mltIndex
 	}
 }
 
+// forIndexAndAlias runs the test, for both index types, on one index
+// holding the four hotels and on an alias of two indexes holding two each.
+func forIndexAndAlias(t *testing.T, test func(t *testing.T, idx Index)) {
+	forEachMLTIndexType(t, func(t *testing.T, newIndex mltIndexFactory) {
+		t.Run("index", func(t *testing.T) {
+			test(t, newIndex(t, "hotel_10025", "hotel_10063", "hotel_10098", "hotel_10142"))
+		})
+		t.Run("alias", func(t *testing.T) {
+			test(t, newHotelsAlias(t, newIndex))
+		})
+	})
+}
+
+// newHotelsAlias returns an alias of two indexes; the source document of
+// most tests, hotel_10025, and its closest match are in different members.
+func newHotelsAlias(t *testing.T, newIndex mltIndexFactory) Index {
+	return NewIndexAlias(newIndex(t, "hotel_10025", "hotel_10142"), newIndex(t, "hotel_10063", "hotel_10098"))
+}
+
+// likeHotel is the query most tests run: the hotels like hotel_10025, which
+// are hotel_10063 (five shared terms) and hotel_10098 (three).
+func likeHotel() *query.MoreLikeThisQuery {
+	return query.NewMoreLikeThisQuery([]string{"description"}, []string{"hotel_10025"})
+}
+
+// rewrittenDisjunction returns the disjunction of terms a like_ids node
+// was rewritten into.
+func rewrittenDisjunction(t *testing.T, rewritten query.Query) *query.DisjunctionQuery {
+	t.Helper()
+	bq, ok := rewritten.(*query.BooleanQuery)
+	if !ok {
+		t.Fatalf("expected a boolean query, got %T", rewritten)
+	}
+	must, ok := bq.Must.(*query.ConjunctionQuery)
+	if !ok || len(must.Conjuncts) != 1 {
+		t.Fatalf("expected a must conjunction with one clause, got %#v", bq.Must)
+	}
+	disj, ok := must.Conjuncts[0].(*query.DisjunctionQuery)
+	if !ok {
+		t.Fatalf("expected a disjunction, got %T", must.Conjuncts[0])
+	}
+	return disj
+}
+
 func mltHitIDs(sr *SearchResult) []string {
 	rv := make([]string, 0, len(sr.Hits))
 	for _, hit := range sr.Hits {
@@ -114,11 +158,10 @@ func assertHitSet(t *testing.T, sr *SearchResult, want ...string) {
 	}
 }
 
-func TestMoreLikeThisSingleIndex(t *testing.T) {
-	forEachMLTIndexType(t, func(t *testing.T, newIndex mltIndexFactory) {
-		idx := newIndex(t, "hotel_10025", "hotel_10063", "hotel_10098", "hotel_10142")
-
-		req := NewSearchRequest(query.NewMoreLikeThisQuery([]string{"description"}, []string{"hotel_10025"}))
+func TestMoreLikeThis(t *testing.T) {
+	forIndexAndAlias(t, func(t *testing.T, idx Index) {
+		q := likeHotel()
+		req := NewSearchRequest(q)
 		req.Explain = true
 		sr, err := idx.Search(req)
 		if err != nil {
@@ -128,21 +171,44 @@ func TestMoreLikeThisSingleIndex(t *testing.T) {
 		// 10098 shares hotel, heated and pool; 10142 shares nothing;
 		// the source document itself is excluded
 		assertHitIDs(t, sr, "hotel_10063", "hotel_10098")
-		if _, ok := sr.Request.Query.(*query.MoreLikeThisQuery); !ok {
-			t.Errorf("expected the echoed request to carry the more_like_this query, got %T", sr.Request.Query)
+		if sr.Status.Failed != 0 || sr.Status.Successful != sr.Status.Total {
+			t.Errorf("unexpected status %+v", sr.Status)
 		}
 		for _, hit := range sr.Hits {
 			if hit.Expl == nil {
 				t.Errorf("expected an explanation for hit %s", hit.ID)
 			}
 		}
+		// the rewrite is internal: the caller's request and its echo still
+		// carry the more_like_this node
+		if req.Query != q {
+			t.Error("expected the caller's query to be left in the request")
+		}
+		if _, ok := sr.Request.Query.(*query.MoreLikeThisQuery); !ok {
+			t.Errorf("expected the echoed request to carry the more_like_this query, got %T", sr.Request.Query)
+		}
+		// with explain the query that ran is returned too, with notes
+		if sr.RewrittenQuery == nil {
+			t.Fatal("expected the rewritten query with explain")
+		}
+		disj := rewrittenDisjunction(t, sr.RewrittenQuery.Query)
+		if disj.Notes == nil || disj.Disjuncts[0].(*query.TermQuery).Notes == nil {
+			t.Error("expected notes on the rewritten query")
+		}
+
+		// a run without explain returns neither the query nor the request
+		sr, err = idx.Search(NewSearchRequest(likeHotel()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sr.RewrittenQuery != nil || sr.Request != nil || len(sr.Hits) != 2 {
+			t.Errorf("expected only the hits from a normal run, got %+v", sr)
+		}
 	})
 }
 
-func TestMoreLikeThisSingleIndexLikeText(t *testing.T) {
-	forEachMLTIndexType(t, func(t *testing.T, newIndex mltIndexFactory) {
-		idx := newIndex(t, "hotel_10025", "hotel_10063", "hotel_10098", "hotel_10142")
-
+func TestMoreLikeThisLikeText(t *testing.T) {
+	forIndexAndAlias(t, func(t *testing.T, idx Index) {
 		q := query.NewMoreLikeThisQuery([]string{"description"}, nil)
 		q.LikeText = "boutique harbourfront rooftop pool"
 		sr, err := idx.Search(NewSearchRequest(q))
@@ -158,13 +224,21 @@ func TestMoreLikeThisSingleIndexLikeText(t *testing.T) {
 	})
 }
 
-func TestMoreLikeThisSingleIndexMin(t *testing.T) {
-	forEachMLTIndexType(t, func(t *testing.T, newIndex mltIndexFactory) {
-		idx := newIndex(t, "hotel_10025", "hotel_10063", "hotel_10098", "hotel_10142")
-
-		q := query.NewMoreLikeThisQuery([]string{"description"}, []string{"hotel_10025"})
+func TestMoreLikeThisMin(t *testing.T) {
+	forIndexAndAlias(t, func(t *testing.T, idx Index) {
+		q := likeHotel()
 		q.SetMin(4) // 10098 shares only three terms
 		sr, err := idx.Search(NewSearchRequest(q))
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertHitIDs(t, sr, "hotel_10063")
+
+		// hotel_10025 analyzes to ten terms; 50% of them is five, which
+		// 10063 shares and 10098 does not
+		q = likeHotel()
+		q.SetMinPercent(50)
+		sr, err = idx.Search(NewSearchRequest(q))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -172,10 +246,8 @@ func TestMoreLikeThisSingleIndexMin(t *testing.T) {
 	})
 }
 
-func TestMoreLikeThisSingleIndexUnknownDoc(t *testing.T) {
-	forEachMLTIndexType(t, func(t *testing.T, newIndex mltIndexFactory) {
-		idx := newIndex(t, "hotel_10025", "hotel_10063")
-
+func TestMoreLikeThisUnknownDoc(t *testing.T) {
+	forIndexAndAlias(t, func(t *testing.T, idx Index) {
 		sr, err := idx.Search(NewSearchRequest(
 			query.NewMoreLikeThisQuery([]string{"description"}, []string{"does_not_exist"})))
 		if err != nil {
@@ -209,8 +281,7 @@ func TestMoreLikeThisCollectStats(t *testing.T) {
 			t.Fatal(err)
 		}
 		// only the document this reader holds is reported
-		if len(stats.FoundIDs) != 1 || stats.FoundIDs[0] != "rep" || len(stats.SourceDocs) != 1 ||
-			stats.SourceDocs[0].ID != "rep" || len(stats.SourceDocs[0].Terms) != 1 {
+		if len(stats.SourceDocs) != 1 || stats.SourceDocs[0].ID != "rep" || len(stats.SourceDocs[0].Terms) != 1 {
 			t.Fatalf("unexpected stats %+v", stats)
 		}
 		// tf comes from the posting entry of the source document, df from
@@ -227,7 +298,7 @@ func TestMoreLikeThisCollectStats(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(stats.FoundIDs) != 0 || len(stats.SourceDocs) != 0 || len(stats.Terms) != 0 {
+		if len(stats.SourceDocs) != 0 || len(stats.Terms) != 0 {
 			t.Errorf("expected empty stats for a missing document, got %+v", stats)
 		}
 
@@ -242,75 +313,105 @@ func TestMoreLikeThisCollectStats(t *testing.T) {
 		if len(stats.SourceDocs) != 0 || len(stats.Terms) != 2 {
 			t.Fatalf("unexpected like_text stats %+v", stats)
 		}
-		if st := stats.Terms[0]; st.Term != "pool" || st.TF != 2 || st.DF != 4 || st.DocCount != 5 {
-			t.Errorf("unexpected like_text term stat %+v", st)
-		}
-		if st := stats.Terms[1]; st.Term != "unknownword" || st.TF != 1 || st.DF != 0 {
-			t.Errorf("unexpected like_text term stat %+v", st)
+		for _, st := range stats.Terms {
+			switch {
+			case st.Term == "pool" && st.TF == 2 && st.DF == 4 && st.DocCount == 5:
+			case st.Term == "unknownword" && st.TF == 1 && st.DF == 0:
+			default:
+				t.Errorf("unexpected like_text term stat %+v", st)
+			}
 		}
 
-		// an invalid node is refused here too, not only by Searcher
-		q = query.NewMoreLikeThisQuery(nil, []string{"rep"})
-		if _, err = q.CollectStats(context.Background(), reader, idx.Mapping()); err == nil {
-			t.Error("expected a validation error for a node without fields")
+		// two source documents sharing a term: each gets its own tf for
+		// it, read from one posting list, and the same df
+		q = query.NewMoreLikeThisQuery([]string{"description"}, []string{"rep", "hotel_10098"})
+		stats, err = q.CollectStats(context.Background(), reader, idx.Mapping())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(stats.SourceDocs) != 2 {
+			t.Fatalf("expected both source documents, got %+v", stats)
+		}
+		poolTF := make(map[string]uint64)
+		for _, doc := range stats.SourceDocs {
+			for _, st := range doc.Terms {
+				if st.Term == "pool" {
+					poolTF[doc.ID] = st.TF
+					if st.DF != 4 || st.DocCount != 5 {
+						t.Errorf("%s: unexpected df or document count %+v", doc.ID, st)
+					}
+				}
+			}
+		}
+		if poolTF["rep"] != 3 || poolTF["hotel_10098"] != 1 {
+			t.Errorf("expected the tf of pool per document, got %v", poolTF)
+		}
+
+		// a term below min_term_freq is reported without its df, which
+		// the rewrite would not use
+		q = query.NewMoreLikeThisQuery([]string{"description"}, nil)
+		q.LikeText = "pool pool hotel"
+		q.MinTermFreq = 2
+		stats, err = q.CollectStats(context.Background(), reader, idx.Mapping())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, st := range stats.Terms {
+			if (st.Term == "pool") != (st.DF > 0) {
+				t.Errorf("expected a df for pool only, got %+v", st)
+			}
 		}
 	})
 }
 
 func TestMoreLikeThisFieldWithoutDocValues(t *testing.T) {
-	// the terms of a document are read from doc values; a field without
-	// them is refused rather than recovered by scanning the index
-	im := NewIndexMapping()
+	// a field without doc values is not refused: the index recovers the
+	// terms of the source document on the fly, at a cost
+	withoutDocValues := NewIndexMapping()
 	fm := mapping.NewTextFieldMapping()
 	fm.DocValues = false
-	im.DefaultMapping.AddFieldMappingsAt("description", fm)
+	withoutDocValues.DefaultMapping.AddFieldMappingsAt("description", fm)
+	dynamicWithoutDocValues := NewIndexMapping()
+	dynamicWithoutDocValues.DocValuesDynamic = false
+
+	for name, im := range map[string]mapping.IndexMapping{
+		"mapped field":  withoutDocValues,
+		"dynamic field": dynamicWithoutDocValues,
+	} {
+		memOnly, err := NewMemOnly(im)
+		if err != nil {
+			t.Fatal(err)
+		}
+		onDisk, err := NewUsing(t.TempDir(), im, scorch.Name, scorch.Name, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for indexType, idx := range map[string]Index{"upsidedown": memOnly, "scorch": onDisk} {
+			mltIndexDocs(t, idx, "hotel_10025", "hotel_10063", "hotel_10098", "hotel_10142")
+			sr, err := idx.Search(NewSearchRequest(
+				likeHotel()))
+			if err != nil {
+				t.Fatalf("%s, %s: %v", name, indexType, err)
+			}
+			assertHitIDs(t, sr, "hotel_10063", "hotel_10098")
+		}
+	}
+
+	// neither is a field of another type: the query finds nothing useful
+	// there, as any other query on an incompatible field
+	im := NewIndexMapping()
+	im.DefaultMapping.AddFieldMappingsAt("stars", mapping.NewNumericFieldMapping())
 	idx, err := NewMemOnly(im)
 	if err != nil {
 		t.Fatal(err)
 	}
-	mltIndexDocs(t, idx, "hotel_10025", "hotel_10063")
-
-	_, err = idx.Search(NewSearchRequest(
-		query.NewMoreLikeThisQuery([]string{"description"}, []string{"hotel_10025"})))
-	if err == nil || !strings.Contains(err.Error(), "no doc values") {
-		t.Errorf("expected a doc values error, got %v", err)
-	}
-
-	// a non-text field is refused as well
-	im = NewIndexMapping()
-	im.DefaultMapping.AddFieldMappingsAt("description", mapping.NewKeywordFieldMapping())
-	im.DefaultMapping.AddFieldMappingsAt("stars", mapping.NewNumericFieldMapping())
-	idx2, err := NewMemOnly(im)
-	if err != nil {
+	t.Cleanup(func() { _ = idx.Close() })
+	if err := idx.Index("h", map[string]interface{}{"stars": 3}); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = idx2.Close() })
-	if err := idx2.Index("h", map[string]interface{}{"description": "x", "stars": 3}); err != nil {
-		t.Fatal(err)
-	}
-	_, err = idx2.Search(NewSearchRequest(
-		query.NewMoreLikeThisQuery([]string{"stars"}, []string{"h"})))
-	if err == nil || !strings.Contains(err.Error(), "not a text field") {
-		t.Errorf("expected a field type error, got %v", err)
-	}
-	// keyword fields are text fields with doc values: accepted
-	if _, err = idx2.Search(NewSearchRequest(
-		query.NewMoreLikeThisQuery([]string{"description"}, []string{"h"}))); err != nil {
-		t.Errorf("expected a keyword field to be accepted, got %v", err)
-	}
-
-	// dynamically mapped fields follow docvalues_dynamic
-	im = NewIndexMapping()
-	im.DocValuesDynamic = false
-	idx3, err := NewMemOnly(im)
-	if err != nil {
-		t.Fatal(err)
-	}
-	mltIndexDocs(t, idx3, "hotel_10025")
-	_, err = idx3.Search(NewSearchRequest(
-		query.NewMoreLikeThisQuery([]string{"description"}, []string{"hotel_10025"})))
-	if err == nil || !strings.Contains(err.Error(), "no doc values") {
-		t.Errorf("expected a doc values error for a dynamic field, got %v", err)
+	if _, err = idx.Search(NewSearchRequest(
+		query.NewMoreLikeThisQuery([]string{"stars"}, []string{"h"}))); err != nil {
+		t.Errorf("expected no error on a numeric field, got %v", err)
 	}
 }
 
@@ -339,36 +440,6 @@ func TestMoreLikeThisMultiField(t *testing.T) {
 	})
 }
 
-func TestMoreLikeThisAlias(t *testing.T) {
-	forEachMLTIndexType(t, func(t *testing.T, newIndex mltIndexFactory) {
-		// the source document lives in the first index only; phase A has
-		// to find it there and phase B must still search both indexes
-		i1 := newIndex(t, "hotel_10025", "hotel_10142")
-		i2 := newIndex(t, "hotel_10063", "hotel_10098")
-		alias := NewIndexAlias(i1, i2)
-
-		q := query.NewMoreLikeThisQuery([]string{"description"}, []string{"hotel_10025"})
-		req := NewSearchRequest(q)
-		req.Explain = true
-		sr, err := alias.Search(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		assertHitIDs(t, sr, "hotel_10063", "hotel_10098")
-		if sr.Status.Successful != 2 || sr.Status.Failed != 0 {
-			t.Errorf("unexpected status %+v", sr.Status)
-		}
-		// the rewrite is internal: the caller's request and its echo
-		// still carry the more_like_this node
-		if req.Query != q {
-			t.Error("expected the caller's query to be restored after the search")
-		}
-		if _, ok := sr.Request.Query.(*query.MoreLikeThisQuery); !ok {
-			t.Errorf("expected the echoed request to carry the more_like_this query, got %T", sr.Request.Query)
-		}
-	})
-}
-
 func TestMoreLikeThisAliasNested(t *testing.T) {
 	forEachMLTIndexType(t, func(t *testing.T, newIndex mltIndexFactory) {
 		// the same through an alias of aliases, as a cbft coordinator
@@ -380,7 +451,7 @@ func TestMoreLikeThisAliasNested(t *testing.T) {
 		root := NewIndexAlias(i1, inner)
 
 		sr, err := root.Search(NewSearchRequest(
-			query.NewMoreLikeThisQuery([]string{"description"}, []string{"hotel_10025"})))
+			likeHotel()))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -391,54 +462,16 @@ func TestMoreLikeThisAliasNested(t *testing.T) {
 	})
 }
 
-func TestMoreLikeThisAliasLikeText(t *testing.T) {
-	forEachMLTIndexType(t, func(t *testing.T, newIndex mltIndexFactory) {
-		i1 := newIndex(t, "hotel_10025", "hotel_10142")
-		i2 := newIndex(t, "hotel_10063", "hotel_10098")
-		alias := NewIndexAlias(i1, i2)
-
-		q := query.NewMoreLikeThisQuery([]string{"description"}, nil)
-		q.LikeText = "boutique harbourfront rooftop pool"
-		sr, err := alias.Search(NewSearchRequest(q))
-		if err != nil {
-			t.Fatal(err)
-		}
-		got := mltHitIDs(sr)
-		if len(got) != 3 || got[2] != "hotel_10098" {
-			t.Fatalf("expected 10025 and 10063 ahead of 10098, got %v", got)
-		}
-	})
-}
-
-func TestMoreLikeThisAliasMissingDoc(t *testing.T) {
-	forEachMLTIndexType(t, func(t *testing.T, newIndex mltIndexFactory) {
-		i1 := newIndex(t, "hotel_10025")
-		i2 := newIndex(t, "hotel_10063")
-		alias := NewIndexAlias(i1, i2)
-
-		sr, err := alias.Search(NewSearchRequest(
-			query.NewMoreLikeThisQuery([]string{"description"}, []string{"missing"})))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if sr.Total != 0 {
-			t.Errorf("expected no hits for an unknown document, got %v", mltHitIDs(sr))
-		}
-	})
-}
-
 func TestMoreLikeThisAliasInConjunction(t *testing.T) {
 	forEachMLTIndexType(t, func(t *testing.T, newIndex mltIndexFactory) {
 		// a more_like_this node inside a larger query is substituted in
 		// place
-		i1 := newIndex(t, "hotel_10025", "hotel_10142")
-		i2 := newIndex(t, "hotel_10063", "hotel_10098")
-		alias := NewIndexAlias(i1, i2)
+		alias := newHotelsAlias(t, newIndex)
 
 		city := query.NewTermQuery("city")
 		city.SetField("description")
 		cq := query.NewConjunctionQuery([]query.Query{
-			query.NewMoreLikeThisQuery([]string{"description"}, []string{"hotel_10025"}),
+			likeHotel(),
 			city,
 		})
 		sr, err := alias.Search(NewSearchRequest(cq))
@@ -459,7 +492,7 @@ func TestMoreLikeThisAliasSourceInNestedAlias(t *testing.T) {
 		inner := NewIndexAlias(i2, i3)
 		root := NewIndexAlias(i1, inner)
 
-		q := query.NewMoreLikeThisQuery([]string{"description"}, []string{"hotel_10025"})
+		q := likeHotel()
 		q.SetMin(4)
 		sr, err := root.Search(NewSearchRequest(q))
 		if err != nil {
@@ -486,7 +519,7 @@ func TestMoreLikeThisAliasDuplicateSourceDoc(t *testing.T) {
 		i2 := newIndex(t, "hotel_10025", "hotel_10098")
 		alias := NewIndexAlias(i1, i2)
 
-		q := query.NewMoreLikeThisQuery([]string{"description"}, []string{"hotel_10025"})
+		q := likeHotel()
 		q.MinTermFreq = 2 // every term occurs once in the document
 		sr, err := alias.Search(NewSearchRequest(q))
 		if err != nil {
@@ -506,11 +539,9 @@ func TestMoreLikeThisAliasDuplicateSourceDoc(t *testing.T) {
 
 func TestMoreLikeThisAliasScoreFusionKeepsBoost(t *testing.T) {
 	forEachMLTIndexType(t, func(t *testing.T, newIndex mltIndexFactory) {
-		i1 := newIndex(t, "hotel_10025", "hotel_10142")
-		i2 := newIndex(t, "hotel_10063", "hotel_10098")
-		alias := NewIndexAlias(i1, i2)
+		alias := newHotelsAlias(t, newIndex)
 
-		q := query.NewMoreLikeThisQuery([]string{"description"}, []string{"hotel_10025"})
+		q := likeHotel()
 		q.SetBoost(2)
 		req := NewSearchRequest(q)
 		req.Score = ScoreRRF
@@ -552,7 +583,7 @@ func TestMoreLikeThisAliasGlobalBM25(t *testing.T) {
 	// field cardinality gathered must cover the compared field or the
 	// term searchers fail in the second phase
 	ctx := context.WithValue(context.Background(), search.SearchTypeKey, search.GlobalScoring)
-	q := query.NewMoreLikeThisQuery([]string{"description"}, []string{"hotel_10025"})
+	q := likeHotel()
 	sr, err := alias.SearchInContext(ctx, NewSearchRequest(q))
 	if err != nil {
 		t.Fatal(err)
@@ -562,14 +593,12 @@ func TestMoreLikeThisAliasGlobalBM25(t *testing.T) {
 
 func TestMoreLikeThisAliasInBooleanFilter(t *testing.T) {
 	forEachMLTIndexType(t, func(t *testing.T, newIndex mltIndexFactory) {
-		i1 := newIndex(t, "hotel_10025", "hotel_10142")
-		i2 := newIndex(t, "hotel_10063", "hotel_10098")
-		alias := NewIndexAlias(i1, i2)
+		alias := newHotelsAlias(t, newIndex)
 
 		// the similar documents narrowed by a filter clause
 		bq := NewBooleanQuery()
 		bq.AddMust(query.NewMatchAllQuery())
-		bq.AddFilter(query.NewMoreLikeThisQuery([]string{"description"}, []string{"hotel_10025"}))
+		bq.AddFilter(likeHotel())
 		sr, err := alias.Search(NewSearchRequest(bq))
 		if err != nil {
 			t.Fatal(err)
@@ -578,134 +607,66 @@ func TestMoreLikeThisAliasInBooleanFilter(t *testing.T) {
 	})
 }
 
-func TestMoreLikeThisAliasValidation(t *testing.T) {
-	i1 := mltIndexFactories["upsidedown"](t, "hotel_10025")
-	i2 := mltIndexFactories["upsidedown"](t, "hotel_10063")
-	alias := NewIndexAlias(i1, i2)
+func TestMoreLikeThisValidation(t *testing.T) {
+	// an invalid node is refused when the request is validated, also
+	// inside a compound query
+	noFields := &query.MoreLikeThisQuery{LikeIDs: []string{"hotel_10025"}, MaxQueryTerms: 5}
+	if err := NewSearchRequest(noFields).Validate(); err == nil {
+		t.Error("expected a validation error for a node without fields")
+	}
+	if err := NewSearchRequest(query.NewConjunctionQuery([]query.Query{noFields})).Validate(); err == nil {
+		t.Error("expected a validation error for a nested node without fields")
+	}
 
-	// an invalid node is refused at the alias just as on a single index
-	bad := &query.MoreLikeThisQuery{LikeIDs: []string{"hotel_10025"}, MaxQueryTerms: 5}
-	if _, err := alias.Search(NewSearchRequest(bad)); err == nil {
-		t.Error("expected a validation error for a node without fields")
-	}
-	if _, err := i1.Search(NewSearchRequest(bad)); err == nil {
-		t.Error("expected a validation error for a node without fields")
-	}
+	forEachMLTIndexType(t, func(t *testing.T, newIndex mltIndexFactory) {
+		i1 := newIndex(t, "hotel_10025")
+		i2 := newIndex(t, "hotel_10063")
+		alias := NewIndexAlias(i1, i2)
+
+		// a request that was not validated still runs: it finds nothing
+		for name, idx := range map[string]Index{"alias": alias, "index": i1} {
+			sr, err := idx.Search(NewSearchRequest(noFields))
+			if err != nil || sr.Total != 0 {
+				t.Errorf("%s: expected no hits and no error for a node without fields, got %v %v", name, sr, err)
+			}
+		}
+
+		// and the thresholds left at zero by a struct literal mean no
+		// threshold, or the default number of terms
+		bare := &query.MoreLikeThisQuery{Fields: []string{"description"}, LikeIDs: []string{"hotel_10025"}}
+		sr, err := alias.Search(NewSearchRequest(bare))
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertHitIDs(t, sr, "hotel_10063")
+	})
 }
 
-func TestMLTPreSearchResultProcessorMerge(t *testing.T) {
-	term := func(name string, tf, df, n uint64) *search.MLTTermStat {
-		return &search.MLTTermStat{Field: "f", Term: name, TF: tf, DF: df, DocCount: n}
-	}
-	contribution := func(key string, stats *search.MLTStats) *SearchResult {
-		return &SearchResult{PreSearchResults: PreSearchResults{
-			search.MLTPreSearchDataKey: map[string]*search.MLTStats{key: stats},
-		}}
-	}
-	// termFigures is the comparable part of a term stat
-	type termFigures struct {
-		Field, Term  string
-		TF, DF, Docs uint64
-	}
-	figures := func(st *search.MLTTermStat) termFigures {
-		return termFigures{st.Field, st.Term, st.TF, st.DF, st.DocCount}
-	}
-	candidatesByTerm := func(stats *search.MLTStats) map[string]termFigures {
-		rv := make(map[string]termFigures)
-		for _, st := range stats.Candidates() {
-			rv[st.Term] = figures(st)
-		}
-		return rv
-	}
-	// merge runs the contributions through a fresh processor in the given
-	// order; every member is named "" as NewMemOnly indexes are
-	merge := func(contributions ...*SearchResult) *search.MLTStats {
-		p := newMLTPreSearchResultProcessor()
-		for _, c := range contributions {
-			p.add(c, "")
-		}
-		sr := &SearchResult{}
-		p.finalize(sr)
-		return mltStatsOf(sr)["0"]
-	}
+func TestMoreLikeThisAliasSearchBefore(t *testing.T) {
+	forEachMLTIndexType(t, func(t *testing.T, newIndex mltIndexFactory) {
+		alias := newHotelsAlias(t, newIndex)
 
-	// like_ids: member 1 holds a, member 2 holds a copy of a and b
-	m1 := contribution("0", &search.MLTStats{
-		FoundIDs: []string{"a"},
-		SourceDocs: []*search.MLTSourceDoc{{ID: "a", Terms: []*search.MLTTermStat{
-			term("pool", 1, 4, 100), term("rooftop", 1, 2, 100),
-		}}},
+		// the similar documents are 10063 and 10098; the page before
+		// 10098 by ID holds 10063, also through the rewritten request
+		// the members search
+		req := NewSearchRequest(likeHotel())
+		req.SortBy([]string{"_id"})
+		req.SetSearchBefore([]string{"hotel_10098"})
+		sr, err := alias.Search(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertHitIDs(t, sr, "hotel_10063")
+
+		req = NewSearchRequest(likeHotel())
+		req.SortBy([]string{"_id"})
+		req.SetSearchAfter([]string{"hotel_10063"})
+		sr, err = alias.Search(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertHitIDs(t, sr, "hotel_10098")
 	})
-	m2 := contribution("0", &search.MLTStats{
-		FoundIDs: []string{"a", "b"},
-		SourceDocs: []*search.MLTSourceDoc{
-			{ID: "a", Terms: []*search.MLTTermStat{term("pool", 1, 6, 300), term("rooftop", 1, 3, 300)}},
-			{ID: "b", Terms: []*search.MLTTermStat{term("pool", 2, 6, 300), term("heated", 1, 9, 300)}},
-		},
-	})
-	m3 := contribution("0", &search.MLTStats{})
-
-	want := map[string]termFigures{
-		// tf 1 (a, counted once) + 2 (b); df and N from both members
-		"pool": {"f", "pool", 3, 10, 400},
-		// only a has it, but both members hold a and both reported it
-		"rooftop": {"f", "rooftop", 1, 5, 400},
-		// only b has it, held by member 2 alone
-		"heated": {"f", "heated", 1, 9, 300},
-	}
-	for name, order := range map[string][]*SearchResult{
-		"m1 m2 m3": {m1, m2, m3},
-		"m2 m1 m3": {m2, m1, m3},
-		"m3 m2 m1": {m3, m2, m1},
-	} {
-		merged := merge(order...)
-		if merged == nil || len(merged.FoundIDs) != 2 || merged.FoundIDs[0] != "a" || merged.FoundIDs[1] != "b" ||
-			len(merged.SourceDocs) != 2 {
-			t.Fatalf("%s: unexpected merged stats %+v", name, merged)
-		}
-		got := candidatesByTerm(merged)
-		if len(got) != len(want) {
-			t.Fatalf("%s: expected %d terms, got %+v", name, len(want), got)
-		}
-		for termName, w := range want {
-			if got[termName] != w {
-				t.Errorf("%s: %s: expected %+v, got %+v", name, termName, w, got[termName])
-			}
-		}
-	}
-
-	// the merged form of a nested alias is merged again the same way: a
-	// document it accounts for is not counted twice, its df and N count
-	// as one more contribution
-	inner := merge(m2, m3)
-	for name, order := range map[string][]*SearchResult{
-		"leaf then inner": {m1, contribution("0", inner)},
-		"inner then leaf": {contribution("0", inner), m1},
-	} {
-		got := candidatesByTerm(merge(order...))
-		for termName, w := range want {
-			if got[termName] != w {
-				t.Errorf("%s: %s: expected %+v, got %+v", name, termName, w, got[termName])
-			}
-		}
-	}
-
-	// like_text: every member answers for the same terms; tf stays, df
-	// and the document count add up to index-wide figures, whatever the
-	// order and even with members of the same name
-	// a member analyzing the text differently may report another tf; the
-	// largest one is kept so that the order of the answers does not matter
-	t1 := contribution("0", &search.MLTStats{Terms: []*search.MLTTermStat{term("pool", 1, 4, 100)}})
-	t2 := contribution("0", &search.MLTStats{Terms: []*search.MLTTermStat{term("pool", 2, 6, 300)}})
-	for name, order := range map[string][]*SearchResult{"t1 t2": {t1, t2}, "t2 t1": {t2, t1}} {
-		merged := merge(order...)
-		if merged == nil || len(merged.Terms) != 1 || len(merged.SourceDocs) != 0 {
-			t.Fatalf("%s: unexpected merged like_text stats %+v", name, merged)
-		}
-		if st := figures(merged.Terms[0]); st != (termFigures{"f", "pool", 2, 10, 400}) {
-			t.Errorf("%s: unexpected like_text merge %+v", name, st)
-		}
-	}
 }
 
 // valueQuery is a query type that is not a pointer, as an embedder may
@@ -733,14 +694,12 @@ func TestIndexAliasValueTypeQuery(t *testing.T) {
 
 func TestMoreLikeThisAliasTwoNodes(t *testing.T) {
 	forEachMLTIndexType(t, func(t *testing.T, newIndex mltIndexFactory) {
-		i1 := newIndex(t, "hotel_10025", "hotel_10142")
-		i2 := newIndex(t, "hotel_10063", "hotel_10098")
-		alias := NewIndexAlias(i1, i2)
+		alias := newHotelsAlias(t, newIndex)
 
 		// documents like 10025 or like 10098: each node is resolved from
 		// its own source document and excludes only that one
 		dq := query.NewDisjunctionQuery([]query.Query{
-			query.NewMoreLikeThisQuery([]string{"description"}, []string{"hotel_10025"}),
+			likeHotel(),
 			query.NewMoreLikeThisQuery([]string{"description"}, []string{"hotel_10098"}),
 		})
 		sr, err := alias.Search(NewSearchRequest(dq))
@@ -751,91 +710,6 @@ func TestMoreLikeThisAliasTwoNodes(t *testing.T) {
 		// and 10098 through the first; 10142 shares nothing with either
 		assertHitSet(t, sr, "hotel_10063", "hotel_10098", "hotel_10025")
 	})
-}
-
-func TestMoreLikeThisAliasFieldErrorIsHard(t *testing.T) {
-	// a field problem is an error of the request, at the alias as on the
-	// index, not a failed member in an otherwise successful result
-	im := NewIndexMapping()
-	fm := mapping.NewTextFieldMapping()
-	fm.DocValues = false
-	im.DefaultMapping.AddFieldMappingsAt("description", fm)
-	newIndex := func(ids ...string) Index {
-		idx, err := NewMemOnly(im)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return mltIndexDocs(t, idx, ids...)
-	}
-	alias := NewIndexAlias(newIndex("hotel_10025"), newIndex("hotel_10063"))
-	req := NewSearchRequest(query.NewMoreLikeThisQuery([]string{"description"}, []string{"hotel_10025"}))
-	if _, err := alias.Search(req); err == nil || !strings.Contains(err.Error(), "no doc values") {
-		t.Errorf("expected a doc values error from the alias, got %v", err)
-	}
-	// an alias with its own mapping checks against that mapping
-	alias = NewIndexAlias(newIndex("hotel_10025"), newIndex("hotel_10063"))
-	if err := alias.SetIndexMapping(im); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := alias.Search(req); err == nil || !strings.Contains(err.Error(), "no doc values") {
-		t.Errorf("expected a doc values error from the alias with a mapping, got %v", err)
-	}
-}
-
-func TestMoreLikeThisValidateFields(t *testing.T) {
-	im := NewIndexMapping()
-	// a type mapping with a nested document, a renamed field and a field
-	// without doc values
-	hotel := mapping.NewDocumentMapping()
-	noDV := mapping.NewTextFieldMapping()
-	noDV.DocValues = false
-	hotel.AddFieldMappingsAt("summary", noDV)
-	renamed := mapping.NewTextFieldMapping()
-	renamed.Name = "desc"
-	hotel.AddFieldMappingsAt("description", renamed)
-	review := mapping.NewDocumentMapping()
-	review.AddFieldMappingsAt("body", mapping.NewTextFieldMapping())
-	hotel.AddSubDocumentMapping("review", review)
-	im.AddDocumentMapping("hotel", hotel)
-
-	cases := map[string]bool{
-		"review.body": true,  // nested, text, doc values
-		"desc":        true,  // the field's own name
-		"summary":     false, // no doc values
-		"title":       true,  // not mapped: dynamic, docvalues_dynamic on
-	}
-	for field, ok := range cases {
-		q := query.NewMoreLikeThisQuery([]string{field}, []string{"h"})
-		err := q.ValidateFields(im)
-		if ok && err != nil {
-			t.Errorf("%s: expected the field to be accepted, got %v", field, err)
-		}
-		if !ok && err == nil {
-			t.Errorf("%s: expected the field to be refused", field)
-		}
-	}
-	// no mapping to check against: nothing is refused
-	if err := query.NewMoreLikeThisQuery([]string{"summary"}, []string{"h"}).ValidateFields(nil); err != nil {
-		t.Errorf("expected no error without a mapping, got %v", err)
-	}
-	// a like_text only analyzes its input: no doc values needed
-	lt := query.NewMoreLikeThisQuery([]string{"summary"}, nil)
-	lt.LikeText = "some words"
-	if err := lt.ValidateFields(im); err != nil {
-		t.Errorf("expected like_text to be accepted on a field without doc values, got %v", err)
-	}
-	// a nested field's values live in child documents: refused for now
-	nested := NewIndexMapping()
-	reviews := mapping.NewNestedDocumentMapping()
-	reviews.AddFieldMappingsAt("body", mapping.NewTextFieldMapping())
-	nested.DefaultMapping.AddSubDocumentMapping("reviews", reviews)
-	nq := query.NewMoreLikeThisQuery([]string{"reviews.body"}, []string{"h"})
-	if err := nq.ValidateFields(nested); err == nil || !strings.Contains(err.Error(), "nested") {
-		t.Errorf("expected a nested field to be refused, got %v", err)
-	}
-	if err := query.NewMoreLikeThisQuery([]string{"description"}, []string{"h"}).ValidateFields(nested); err != nil {
-		t.Errorf("expected a field outside the nested mapping to be accepted, got %v", err)
-	}
 }
 
 func TestMoreLikeThisLikeTextWithoutDocValues(t *testing.T) {
@@ -859,52 +733,11 @@ func TestMoreLikeThisLikeTextWithoutDocValues(t *testing.T) {
 	assertHitSet(t, sr, "hotel_10025", "hotel_10063")
 }
 
-func TestIndexAliasMappingThroughNestedAliases(t *testing.T) {
-	// the scoring model used to rank the terms is taken from the members,
-	// also when the members are aliases without a mapping of their own
-	im := NewIndexMapping()
-	im.ScoringModel = index.BM25Scoring
-	newIndex := func(ids ...string) Index {
-		idx, err := NewUsing(t.TempDir(), im, scorch.Name, scorch.Name, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return mltIndexDocs(t, idx, ids...)
-	}
-	inner1 := NewIndexAlias(newIndex("hotel_10025"), newIndex("hotel_10142"))
-	inner2 := NewIndexAlias(newIndex("hotel_10063"), newIndex("hotel_10098"))
-	root := NewIndexAlias(inner1, inner2)
-	if m := root.aliasMapping(); m == nil || !isBM25Enabled(m) {
-		t.Errorf("expected the members' bm25 mapping through the nested aliases, got %v", m)
-	}
-	// and the search works through that tree
-	sr, err := root.Search(NewSearchRequest(query.NewMoreLikeThisQuery([]string{"description"}, []string{"hotel_10025"})))
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertHitSet(t, sr, "hotel_10063", "hotel_10098")
-}
-
-func TestRewriteOnlyFlags(t *testing.T) {
-	// a rewrite_only request only needs the more_like_this lookup
-	if got := rewriteOnlyFlags(nil); got != nil {
-		t.Errorf("expected nil flags to stay nil, got %+v", got)
-	}
-	if got := rewriteOnlyFlags(&preSearchFlags{knn: true, synonyms: true, bm25: true}); got != nil {
-		t.Errorf("expected no preSearch without a more_like_this node, got %+v", got)
-	}
-	got := rewriteOnlyFlags(&preSearchFlags{knn: true, synonyms: true, bm25: true, mlt: true})
-	if got == nil || !got.mlt || got.knn || got.synonyms || got.bm25 {
-		t.Errorf("expected only the mlt flag kept, got %+v", got)
-	}
-}
-
 func TestPreSearchResultsJSONRoundTrip(t *testing.T) {
 	// a preSearch result travels between nodes as JSON; the more_like_this
-	// stats come back typed through the registered parser, an entry
-	// without a parser is dropped rather than failing the decode
+	// stats come back typed, an entry under an unknown key is dropped
+	// rather than failing the decode
 	stats := map[string]*search.MLTStats{"0": {
-		FoundIDs: []string{"a"},
 		SourceDocs: []*search.MLTSourceDoc{{ID: "a", Terms: []*search.MLTTermStat{
 			{Field: "f", Term: "pool", TF: 3, DF: 4, DocCount: 10},
 		}}},
@@ -926,7 +759,7 @@ func TestPreSearchResultsJSONRoundTrip(t *testing.T) {
 	}
 	got := mltStatsOf(&back)
 	if got == nil || got["0"] == nil || len(got["0"].SourceDocs) != 1 || got["0"].SourceDocs[0].Terms[0].TF != 3 {
-		t.Errorf("expected the stats decoded through the registered parser, got %+v", back.PreSearchResults)
+		t.Errorf("expected the stats decoded with their type, got %+v", back.PreSearchResults)
 	}
 
 	withUnknown := strings.Replace(string(data), `"pre_search_results":{`, `"pre_search_results":{"_future_feature_key":{"x":1},`, 1)
@@ -949,7 +782,7 @@ func TestPreSearchResultsJSONRoundTrip(t *testing.T) {
 }
 
 func TestMoreLikeThisRequestJSONRoundTrip(t *testing.T) {
-	// the node nested in a boolean query, plus the preSearch marker, as
+	// the node nested in a boolean query, plus the second-phase marker, as
 	// a request travels between nodes of a cluster
 	var req SearchRequest
 	err := json.Unmarshal([]byte(`{
@@ -969,7 +802,7 @@ func TestMoreLikeThisRequestJSONRoundTrip(t *testing.T) {
 		t.Fatalf("unexpected parsed node %+v", nodes)
 	}
 	if done, ok := req.PreSearchData[search.MLTPreSearchDataKey].(bool); !ok || !done {
-		t.Errorf("expected the preSearch marker to be parsed, got %+v", req.PreSearchData)
+		t.Errorf("expected the second-phase marker to be parsed, got %+v", req.PreSearchData)
 	}
 	data, err := json.Marshal(&req)
 	if err != nil {
@@ -983,23 +816,28 @@ func TestMoreLikeThisRequestJSONRoundTrip(t *testing.T) {
 		t.Errorf("round trip lost the node: %s", data)
 	}
 	if done, ok := back.PreSearchData[search.MLTPreSearchDataKey].(bool); !ok || !done {
-		t.Errorf("round trip lost the preSearch marker: %s", data)
+		t.Errorf("round trip lost the second-phase marker: %s", data)
 	}
-}
 
-func TestMoreLikeThisMinPercentEndToEnd(t *testing.T) {
-	forEachMLTIndexType(t, func(t *testing.T, newIndex mltIndexFactory) {
-		idx := newIndex(t, "hotel_10025", "hotel_10063", "hotel_10098", "hotel_10142")
-		// hotel_10025 analyzes to ten terms; 50% of them is five, which
-		// 10063 shares and 10098 (three) does not
-		q := query.NewMoreLikeThisQuery([]string{"description"}, []string{"hotel_10025"})
-		q.SetMinPercent(50)
-		sr, err := idx.Search(NewSearchRequest(q))
+	// the alias sets the marker for every member once it has rewritten the
+	// query, so that a member reached over the wire, where an empty
+	// pre_search_data is dropped, still sees the second phase of a search
+	i1 := mltIndexFactories["upsidedown"](t, "hotel_10025")
+	i2 := mltIndexFactories["upsidedown"](t, "hotel_10063")
+	members := []Index{i1, i2}
+	preSearchData, err := constructPreSearchData(&req, &preSearchFlags{mlt: true}, &SearchResult{}, members)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, member := range members {
+		child, err := json.Marshal(createChildSearchRequest(&req, preSearchData[member.Name()]))
 		if err != nil {
 			t.Fatal(err)
 		}
-		assertHitIDs(t, sr, "hotel_10063")
-	})
+		if !strings.Contains(string(child), `"pre_search_data":{"_mlt_pre_search_data_key":true}`) {
+			t.Errorf("expected the marker in the member's request, got %s", child)
+		}
+	}
 }
 
 func TestMoreLikeThisLikeTextByField(t *testing.T) {
@@ -1053,7 +891,7 @@ func TestMoreLikeThisRewriteOnlySingleIndex(t *testing.T) {
 	forEachMLTIndexType(t, func(t *testing.T, newIndex mltIndexFactory) {
 		idx := newIndex(t, "hotel_10025", "hotel_10063", "hotel_10098", "hotel_10142")
 
-		req := NewSearchRequest(query.NewMoreLikeThisQuery([]string{"description"}, []string{"hotel_10025"}))
+		req := NewSearchRequest(likeHotel())
 		req.RewriteOnly = true
 		sr, err := idx.Search(req)
 		if err != nil {
@@ -1068,11 +906,7 @@ func TestMoreLikeThisRewriteOnlySingleIndex(t *testing.T) {
 		if sr.RewrittenQuery == nil {
 			t.Fatal("expected the rewritten query")
 		}
-		bq, ok := sr.RewrittenQuery.Query.(*query.BooleanQuery)
-		if !ok {
-			t.Fatalf("expected a boolean query, got %T", sr.RewrittenQuery.Query)
-		}
-		disj := bq.Must.(*query.ConjunctionQuery).Conjuncts[0].(*query.DisjunctionQuery)
+		disj := rewrittenDisjunction(t, sr.RewrittenQuery.Query)
 		if len(disj.Disjuncts) != 10 || disj.Notes == nil {
 			t.Errorf("expected the ten analyzed terms with notes, got %d terms, notes %s", len(disj.Disjuncts), disj.Notes)
 		}
@@ -1119,7 +953,7 @@ func TestMoreLikeThisRewriteOnlySingleIndex(t *testing.T) {
 		}
 
 		// a normal run returns neither the query nor notes
-		sr, err = idx.Search(NewSearchRequest(query.NewMoreLikeThisQuery([]string{"description"}, []string{"hotel_10025"})))
+		sr, err = idx.Search(NewSearchRequest(likeHotel()))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1131,11 +965,9 @@ func TestMoreLikeThisRewriteOnlySingleIndex(t *testing.T) {
 
 func TestMoreLikeThisRewriteOnlyAlias(t *testing.T) {
 	forEachMLTIndexType(t, func(t *testing.T, newIndex mltIndexFactory) {
-		i1 := newIndex(t, "hotel_10025", "hotel_10142")
-		i2 := newIndex(t, "hotel_10063", "hotel_10098")
-		alias := NewIndexAlias(i1, i2)
+		alias := newHotelsAlias(t, newIndex)
 
-		q := query.NewMoreLikeThisQuery([]string{"description"}, []string{"hotel_10025"})
+		q := likeHotel()
 		req := NewSearchRequest(q)
 		req.RewriteOnly = true
 		sr, err := alias.Search(req)
@@ -1180,38 +1012,6 @@ func TestMoreLikeThisRewriteOnlyAlias(t *testing.T) {
 		}
 		if sr.RewrittenQuery == nil || sr.RewrittenQuery.Query != query.Query(tq) || len(sr.Hits) != 0 {
 			t.Errorf("expected the query itself back, got %+v", sr)
-		}
-	})
-}
-
-func TestMoreLikeThisExplainReturnsRewrittenQuery(t *testing.T) {
-	forEachMLTIndexType(t, func(t *testing.T, newIndex mltIndexFactory) {
-		i1 := newIndex(t, "hotel_10025", "hotel_10142")
-		i2 := newIndex(t, "hotel_10063", "hotel_10098")
-		for name, idx := range map[string]Index{"alias": NewIndexAlias(i1, i2), "index": newIndex(t, "hotel_10025", "hotel_10063", "hotel_10098")} {
-			req := NewSearchRequest(query.NewMoreLikeThisQuery([]string{"description"}, []string{"hotel_10025"}))
-			req.Explain = true
-			sr, err := idx.Search(req)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(sr.Hits) != 2 || sr.RewrittenQuery == nil {
-				t.Errorf("%s: expected hits and the rewritten query with explain, got %+v", name, sr)
-				continue
-			}
-			if _, ok := sr.Request.Query.(*query.MoreLikeThisQuery); !ok {
-				t.Errorf("%s: expected the echoed request to carry the more_like_this query", name)
-			}
-			bq := sr.RewrittenQuery.Query.(*query.BooleanQuery)
-			disj := bq.Must.(*query.ConjunctionQuery).Conjuncts[0].(*query.DisjunctionQuery)
-			if disj.Notes == nil || disj.Disjuncts[0].(*query.TermQuery).Notes == nil {
-				t.Errorf("%s: expected notes on the rewritten query", name)
-			}
-			for _, hit := range sr.Hits {
-				if hit.Expl == nil {
-					t.Errorf("%s: expected an explanation for hit %s", name, hit.ID)
-				}
-			}
 		}
 	})
 }

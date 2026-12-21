@@ -271,8 +271,6 @@ func copySearchRequest(req *SearchRequest, preSearchData map[string]interface{})
 		Score:            req.Score,
 		SearchAfter:      req.SearchAfter,
 		SearchBefore:     req.SearchBefore,
-		RewriteOnly:      req.RewriteOnly,
-		Notes:            req.Notes,
 		KNN:              req.KNN,
 		KNNOperator:      req.KNNOperator,
 		PreSearchData:    preSearchData,
@@ -355,7 +353,7 @@ func validateKNN(req *SearchRequest) error {
 		}
 		// a more_like_this node is resolved by the index alias before the
 		// search, which does not cover knn filters
-		if len(query.ExtractMoreLikeThisQueries(q.FilterQuery)) > 0 {
+		if query.HasMoreLikeThisQuery(q.FilterQuery) {
 			return fmt.Errorf("knn filter query cannot contain a more_like_this query")
 		}
 		if vfq, ok := q.FilterQuery.(query.ValidatableQuery); ok {
@@ -601,17 +599,6 @@ func validateAndDistributeKNNHits(knnHits []*search.DocumentMatch, indexes []Ind
 
 func requestHasKNN(req *SearchRequest) bool {
 	return len(req.KNN) > 0
-}
-
-// knnFiltersContainMoreLikeThis reports whether a knn filter query holds a
-// more_like_this node, which the alias preSearch does not resolve.
-func knnFiltersContainMoreLikeThis(req *SearchRequest) bool {
-	for _, q := range req.KNN {
-		if q != nil && len(query.ExtractMoreLikeThisQueries(q.FilterQuery)) > 0 {
-			return true
-		}
-	}
-	return false
 }
 
 func numKNNQueries(req *SearchRequest) int {

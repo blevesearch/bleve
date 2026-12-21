@@ -566,9 +566,8 @@ type SearchResult struct {
 	BM25Stats *search.BM25Stats `json:"bm25_stats,omitempty"`
 
 	// PreSearchResults carries what the other preSearch features gathered,
-	// keyed like SearchRequest.PreSearchData; see RegisterPreSearchResultParser.
-	// SynonymResult and BM25Stats predate it and keep their own fields for
-	// wire compatibility.
+	// keyed like SearchRequest.PreSearchData. SynonymResult and BM25Stats
+	// predate it and keep their own fields for wire compatibility.
 	PreSearchResults PreSearchResults `json:"pre_search_results,omitempty"`
 
 	// RewrittenQuery is the query as it was (or would be) executed after
@@ -578,22 +577,12 @@ type SearchResult struct {
 }
 
 // PreSearchResults holds the per-feature payloads of a preSearch result,
-// keyed by the feature's PreSearchData key. A feature adds its payload here
-// by registering a parser for its key, without a new SearchResult field.
+// keyed by the feature's PreSearchData key, so that a feature needs no
+// SearchResult field of its own.
 type PreSearchResults map[string]interface{}
 
-// PreSearchResultParser decodes one feature's entry of PreSearchResults.
-type PreSearchResultParser func(data json.RawMessage) (interface{}, error)
-
-var preSearchResultParsers = map[string]PreSearchResultParser{}
-
-// RegisterPreSearchResultParser registers the decoder of the PreSearchResults
-// entry stored under key. It is meant to be called from an init function;
-// an entry without a registered parser is dropped when decoding.
-func RegisterPreSearchResultParser(key string, parser PreSearchResultParser) {
-	preSearchResultParsers[key] = parser
-}
-
+// UnmarshalJSON decodes the payload of every known feature; an entry under
+// another key is dropped.
 func (p *PreSearchResults) UnmarshalJSON(data []byte) error {
 	var tmp map[string]json.RawMessage
 	if err := util.UnmarshalJSON(data, &tmp); err != nil {
@@ -601,15 +590,14 @@ func (p *PreSearchResults) UnmarshalJSON(data []byte) error {
 	}
 	rv := make(PreSearchResults, len(tmp))
 	for key, raw := range tmp {
-		parser, ok := preSearchResultParsers[key]
-		if !ok || len(raw) == 0 {
-			continue
+		switch key {
+		case search.MLTPreSearchDataKey:
+			var stats map[string]*search.MLTStats
+			if err := util.UnmarshalJSON(raw, &stats); err != nil {
+				return fmt.Errorf("preSearch result %q: %v", key, err)
+			}
+			rv[key] = stats
 		}
-		value, err := parser(raw)
-		if err != nil {
-			return fmt.Errorf("preSearch result %q: %v", key, err)
-		}
-		rv[key] = value
 	}
 	*p = rv
 	return nil
