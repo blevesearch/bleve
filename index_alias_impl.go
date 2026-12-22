@@ -780,6 +780,8 @@ func constructBM25PreSearchData(rv map[string]map[string]interface{}, sr *Search
 			rv[index.Name()][search.BM25PreSearchDataKey] = &search.BM25Stats{
 				DocCount:         bmStats.DocCount,
 				FieldCardinality: bmStats.FieldCardinality,
+				ScoringDocCount:  bmStats.ScoringDocCount,
+				FieldLength:      bmStats.FieldLength,
 			}
 		}
 	}

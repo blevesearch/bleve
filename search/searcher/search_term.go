@@ -17,7 +17,6 @@ package searcher
 import (
 	"context"
 	"fmt"
-	"math"
 	"reflect"
 
 	"github.com/blevesearch/bleve/v2/search"
@@ -87,34 +86,15 @@ func tfIDFScoreMetrics(indexReader index.IndexReader) (uint64, error) {
 
 func bm25ScoreMetrics(ctx context.Context, field string,
 	indexReader index.IndexReader) (uint64, float64, error) {
-	var count uint64
-	var fieldCardinality int
-	var err error
-
 	bm25Stats, ok := ctx.Value(search.BM25StatsKey).(*search.BM25Stats)
 	if !ok {
-		count, err = indexReader.DocCount()
-		if err != nil {
-			return 0, 0, err
-		}
-		if bm25Reader, ok := indexReader.(index.BM25Reader); ok {
-			fieldCardinality, err = bm25Reader.FieldCardinality(field)
-			if err != nil {
-				return 0, 0, err
-			}
-		}
-	} else {
-		count = uint64(bm25Stats.DocCount)
-		fieldCardinality, ok = bm25Stats.FieldCardinality[field]
-		if !ok {
-			return 0, 0, fmt.Errorf("field stat for bm25 not present %s", field)
-		}
+		return search.BM25FieldStats(indexReader, field)
 	}
-
-	if count == 0 && fieldCardinality == 0 {
-		return 0, 0, nil
+	count, avg, ok := bm25Stats.FieldStats(field)
+	if !ok {
+		return 0, 0, fmt.Errorf("field stat for bm25 not present %s", field)
 	}
-	return count, math.Ceil(float64(fieldCardinality) / float64(count)), nil
+	return count, avg, nil
 }
 
 func newTermSearcherFromReader(ctx context.Context, indexReader index.IndexReader,

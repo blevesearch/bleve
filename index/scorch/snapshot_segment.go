@@ -46,6 +46,9 @@ type SegmentSnapshot struct {
 
 	rootCountOnce sync.Once
 	rootCount     uint64
+
+	allRootCountOnce sync.Once
+	allRootCount     uint64
 }
 
 func (s *SegmentSnapshot) Segment() segment.Segment {
@@ -146,6 +149,19 @@ func (s *SegmentSnapshot) CountRoot() uint64 {
 		}
 	})
 	return s.rootCount
+}
+
+// CountRootIncludingDeleted counts the root documents of the segment whether
+// deleted or not, which is what the scoring statistics are over.
+func (s *SegmentSnapshot) CountRootIncludingDeleted() uint64 {
+	s.allRootCountOnce.Do(func() {
+		if nsb, ok := s.segment.(segment.NestedSegment); ok {
+			s.allRootCount = nsb.CountRoot(nil)
+		} else {
+			s.allRootCount = s.segment.Count()
+		}
+	})
+	return s.allRootCount
 }
 
 func (s *SegmentSnapshot) DocNumbers(docIDs []string) (*roaring.Bitmap, error) {

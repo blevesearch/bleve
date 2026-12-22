@@ -622,8 +622,9 @@ func (i *indexImpl) preSearch(ctx context.Context, req *SearchRequest, reader in
 	}
 
 	var fts search.FieldTermSynonymMap
-	var count uint64
+	var count, scoringCount uint64
 	var fieldCardinality map[string]int
+	var fieldLength map[string]search.FieldLengthStat
 	if !isMatchNoneQuery(req.Query) {
 		if synMap, ok := i.m.(mapping.SynonymMapping); ok {
 			if synReader, ok := reader.(index.ThesaurusReader); ok {
@@ -639,6 +640,14 @@ func (i *indexImpl) preSearch(ctx context.Context, req *SearchRequest, reader in
 			if err != nil {
 				return nil, err
 			}
+			flr, hasLengths := reader.(search.FieldLengthReader)
+			if hasLengths {
+				scoringCount, err = flr.DocCountForScoring()
+				if err != nil {
+					return nil, err
+				}
+				fieldLength = make(map[string]search.FieldLengthStat)
+			}
 
 			fs, err := query.ExtractFields(req.Query, i.m, search.NewFieldSet())
 			if err != nil {
@@ -649,6 +658,17 @@ func (i *indexImpl) preSearch(ctx context.Context, req *SearchRequest, reader in
 					fieldCardinality[field], err = bm25Reader.FieldCardinality(field)
 					if err != nil {
 						return nil, err
+					}
+				}
+				// the true statistics go along with the old ones, which an index
+				// (or a node) that doesn't know them yet still scores with
+				if hasLengths {
+					total, docs, ok, err := flr.FieldLength(field)
+					if err != nil {
+						return nil, err
+					}
+					if ok {
+						fieldLength[field] = search.FieldLengthStat{Total: total, Docs: docs}
 					}
 				}
 			}
@@ -665,6 +685,8 @@ func (i *indexImpl) preSearch(ctx context.Context, req *SearchRequest, reader in
 		BM25Stats: &search.BM25Stats{
 			DocCount:         float64(count),
 			FieldCardinality: fieldCardinality,
+			ScoringDocCount:  float64(scoringCount),
+			FieldLength:      fieldLength,
 		},
 	}, nil
 }

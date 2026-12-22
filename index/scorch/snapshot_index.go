@@ -90,6 +90,7 @@ type IndexSnapshot struct {
 
 	m3               sync.RWMutex // bm25 metrics specific - not to interfere with TFR creation
 	fieldCardinality map[string]int
+	fieldLength      map[string]fieldLengthStat
 
 	// Stores information about zapx fields that have been
 	// fully deleted (indicated by UpdateFieldInfo.Deleted) or
@@ -220,6 +221,9 @@ func (is *IndexSnapshot) newIndexSnapshotFieldDict(field string,
 	return rv, nil
 }
 
+// FieldCardinality is master's BM25 statistic for the field: the number of
+// distinct terms of each segment's dictionary, summed. It is what an index whose
+// segments can't tell their field lengths (FieldLength) scores with.
 func (is *IndexSnapshot) FieldCardinality(field string) (rv int, err error) {
 	is.m3.RLock()
 	rv, ok := is.fieldCardinality[field]
@@ -245,6 +249,59 @@ func (is *IndexSnapshot) FieldCardinality(field string) (rv int, err error) {
 	rv = fd.Cardinality()
 	is.fieldCardinality[field] = rv
 	return rv, nil
+}
+
+// fieldLengthStat is the sum of the lengths of a field, and the number of docs
+// it is over.
+type fieldLengthStat struct {
+	total, docs uint64
+	ok          bool
+}
+
+// FieldLength is the sum of the lengths (number of tokens) of the field over
+// every document of the snapshot, deleted ones that have not been merged away
+// yet and nested ones included, and the number of those documents: their ratio
+// is the field's average length, which BM25 normalizes by. It is the average
+// that zap picks the score bounds of its blocks at, so a query that scores at
+// it scores where the bounds are tightest. ok is false if a segment can't tell
+// its field lengths: the index then scores with FieldCardinality, as before.
+func (is *IndexSnapshot) FieldLength(field string) (total, docs uint64, ok bool, err error) {
+	is.m3.RLock()
+	st, found := is.fieldLength[field]
+	is.m3.RUnlock()
+	if found {
+		return st.total, st.docs, st.ok, nil
+	}
+
+	is.m3.Lock()
+	defer is.m3.Unlock()
+	if is.fieldLength == nil {
+		is.fieldLength = make(map[string]fieldLengthStat)
+	}
+	if st, found := is.fieldLength[field]; found {
+		return st.total, st.docs, st.ok, nil
+	}
+	st = fieldLengthStat{ok: true}
+	for _, ss := range is.segment {
+		dict, err := ss.segment.Dictionary(field)
+		if err != nil {
+			return 0, 0, false, err
+		}
+		fl, isReporter := dict.(segment.FieldLengthReporter)
+		if !isReporter {
+			st = fieldLengthStat{}
+			break
+		}
+		n, known := fl.FieldLength(nil)
+		if !known {
+			st = fieldLengthStat{}
+			break
+		}
+		st.total += n
+		st.docs += ss.segment.Count()
+	}
+	is.fieldLength[field] = st
+	return st.total, st.docs, st.ok, nil
 }
 
 func (is *IndexSnapshot) FieldDict(field string) (index.FieldDict, error) {
@@ -489,6 +546,17 @@ func (is *IndexSnapshot) DocCount() (uint64, error) {
 	var rv uint64
 	for _, segment := range is.segment {
 		rv += segment.CountRoot()
+	}
+	return rv, nil
+}
+
+// DocCountForScoring is the number of root documents in the snapshot, deleted
+// ones included: what the scoring statistics, and the document frequency of a
+// term, are over. It is a sum of per segment counts that are known already.
+func (is *IndexSnapshot) DocCountForScoring() (uint64, error) {
+	var rv uint64
+	for _, segment := range is.segment {
+		rv += segment.CountRootIncludingDeleted()
 	}
 	return rv, nil
 }

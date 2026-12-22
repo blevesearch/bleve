@@ -16,9 +16,90 @@ package search
 
 import (
 	"context"
+	"math"
+	"os"
+	"strconv"
 
+	index "github.com/blevesearch/bleve_index_api"
 	"github.com/blevesearch/geo/s2"
 )
+
+// FieldLengthReader is implemented by index readers that know the true BM25
+// statistics of a field: the number of documents scores are computed over, and
+// the field's total length (number of tokens) with the number of documents it
+// is summed over, whose ratio is the average field length.
+//
+// The documents are all those of the index, deleted ones that have not been
+// merged away yet included. A term's document frequency includes them too (it
+// is the length of its postings), and counting both the same way keeps the
+// frequency from topping the total, which would make the idf negative. Lucene
+// and tantivy do the same.
+//
+// ok is false if the index can't tell (some of its segments are of a format
+// that keeps no field lengths): it is then scored with DocCount and
+// FieldCardinality, as it always was.
+type FieldLengthReader interface {
+	DocCountForScoring() (uint64, error)
+	FieldLength(field string) (total, docs uint64, ok bool, err error)
+}
+
+// BM25FieldStats are the statistics BM25 scores a field with: the number of
+// documents for the idf, and the average length of the field.
+//
+// An index that keeps field lengths (see FieldLengthReader) gives the true
+// average; any other gives what it always did, ceil(FieldCardinality / DocCount),
+// which is the number of distinct terms per document rather than tokens, so
+// that its scores don't change.
+func BM25FieldStats(r index.IndexReader, field string) (count uint64, avgDocLength float64, err error) {
+	if flr, ok := r.(FieldLengthReader); ok {
+		total, docs, ok, err := flr.FieldLength(field)
+		if err != nil {
+			return 0, 0, err
+		}
+		if ok && total > 0 && docs > 0 {
+			count, err = flr.DocCountForScoring()
+			if err != nil {
+				return 0, 0, err
+			}
+			return count, BenchAvgdlScale * float64(total) / float64(docs), nil
+		}
+	}
+	count, err = r.DocCount()
+	if err != nil {
+		return 0, 0, err
+	}
+	var fieldCardinality int
+	if bm25Reader, ok := r.(index.BM25Reader); ok {
+		fieldCardinality, err = bm25Reader.FieldCardinality(field)
+		if err != nil {
+			return 0, 0, err
+		}
+	}
+	return count, legacyAvgDocLength(fieldCardinality, count), nil
+}
+
+// legacyAvgDocLength is the average field length of an index that keeps no field
+// lengths.
+func legacyAvgDocLength(fieldCardinality int, count uint64) float64 {
+	if count == 0 {
+		return 0
+	}
+	return BenchAvgdlScale * math.Ceil(float64(fieldCardinality)/float64(count))
+}
+
+// BenchAvgdlScale (env BLEVE_BENCH_AVGDL_SCALE, bench builds only) multiplies
+// the average field length BM25 scores at: an index whose average has drifted
+// from the one its segments were written at.
+var BenchAvgdlScale = func() float64 {
+	if f, err := strconv.ParseFloat(os.Getenv("BLEVE_BENCH_AVGDL_SCALE"), 64); err == nil && f > 0 {
+		return f
+	}
+	return 1
+}()
+
+// BenchNoPrune (env BLEVE_BENCH_NOPRUNE=1, bench builds only) makes no term
+// prunable: every match is scored, through the same per segment code.
+var BenchNoPrune = os.Getenv("BLEVE_BENCH_NOPRUNE") == "1"
 
 func MergeLocations(locations []FieldTermLocationMap) FieldTermLocationMap {
 	rv := locations[0]
@@ -289,6 +370,34 @@ var (
 type BM25Stats struct {
 	DocCount         float64        `json:"doc_count"`
 	FieldCardinality map[string]int `json:"field_cardinality"`
+
+	// The true statistics (see FieldLengthReader), when every index the stats
+	// are summed over has them: the documents scores are over, and for each field
+	// its total length and the documents that is summed over. A field missing
+	// from FieldLength is scored with DocCount and FieldCardinality.
+	ScoringDocCount float64                    `json:"scoring_doc_count,omitempty"`
+	FieldLength     map[string]FieldLengthStat `json:"field_length,omitempty"`
+}
+
+// FieldLengthStat is the total length of a field and the number of documents it
+// is summed over.
+type FieldLengthStat struct {
+	Total uint64 `json:"total"`
+	Docs  uint64 `json:"docs"`
+}
+
+// FieldStats are the count and average field length BM25 scores field with,
+// from the stats.
+func (b *BM25Stats) FieldStats(field string) (count uint64, avgDocLength float64, ok bool) {
+	if fl, found := b.FieldLength[field]; found && fl.Total > 0 && fl.Docs > 0 {
+		return uint64(b.ScoringDocCount), BenchAvgdlScale * float64(fl.Total) / float64(fl.Docs), true
+	}
+	fieldCardinality, found := b.FieldCardinality[field]
+	if !found {
+		return 0, 0, false
+	}
+	count = uint64(b.DocCount)
+	return count, legacyAvgDocLength(fieldCardinality, count), true
 }
 
 // FieldSet represents a set of queried fields.

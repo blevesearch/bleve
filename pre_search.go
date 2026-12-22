@@ -85,28 +85,60 @@ func (s *synonymPreSearchResultProcessor) finalize(sr *SearchResult) {
 type bm25PreSearchResultProcessor struct {
 	docCount         float64 // bm25 specific stats
 	fieldCardinality map[string]int
+
+	// the true statistics, summed over the parts that have them; a field's
+	// count of parts says whether all of them did
+	parts           int
+	scoringDocCount float64
+	fieldLength     map[string]search.FieldLengthStat
+	fieldLengthOf   map[string]int
 }
 
 func newBM25PreSearchResultProcessor() *bm25PreSearchResultProcessor {
 	return &bm25PreSearchResultProcessor{
 		fieldCardinality: make(map[string]int),
+		fieldLength:      make(map[string]search.FieldLengthStat),
+		fieldLengthOf:    make(map[string]int),
 	}
 }
 
 // TODO How will this work for queries other than term queries?
 func (b *bm25PreSearchResultProcessor) add(sr *SearchResult, indexName string) {
 	if sr.BM25Stats != nil {
+		b.parts++
 		b.docCount += sr.BM25Stats.DocCount
 		for field, cardinality := range sr.BM25Stats.FieldCardinality {
 			b.fieldCardinality[field] += cardinality
+		}
+		b.scoringDocCount += sr.BM25Stats.ScoringDocCount
+		for field, fl := range sr.BM25Stats.FieldLength {
+			sum := b.fieldLength[field]
+			sum.Total += fl.Total
+			sum.Docs += fl.Docs
+			b.fieldLength[field] = sum
+			b.fieldLengthOf[field]++
 		}
 	}
 }
 
 func (b *bm25PreSearchResultProcessor) finalize(sr *SearchResult) {
+	// a field's true statistics are only those of the whole if every part had
+	// them: summed with the parts that don't, they would be of a part of the
+	// documents only, and the field is scored with the old ones instead
+	var fieldLength map[string]search.FieldLengthStat
+	for field, fl := range b.fieldLength {
+		if b.fieldLengthOf[field] == b.parts {
+			if fieldLength == nil {
+				fieldLength = make(map[string]search.FieldLengthStat)
+			}
+			fieldLength[field] = fl
+		}
+	}
 	sr.BM25Stats = &search.BM25Stats{
 		DocCount:         b.docCount,
 		FieldCardinality: b.fieldCardinality,
+		ScoringDocCount:  b.scoringDocCount,
+		FieldLength:      fieldLength,
 	}
 }
 
