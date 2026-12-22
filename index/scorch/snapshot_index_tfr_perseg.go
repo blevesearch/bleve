@@ -114,6 +114,15 @@ func (r *PerSegmentIndexSnapshotTermFieldReader) DecodedBounds() index.BlockBoun
 	return r.blockIter.DecodedBounds()
 }
 
+// BoundRefAvgLen is the average field length the pairs of the list's skip
+// entries were picked at, if the segment can tell.
+func (r *PerSegmentIndexSnapshotTermFieldReader) BoundRefAvgLen() (float64, bool) {
+	if rr, ok := r.blockIter.(interface{ BoundRefAvgLen() (float64, bool) }); ok {
+		return rr.BoundRefAvgLen()
+	}
+	return 0, false
+}
+
 // TermBounds are the bounds of the whole list.
 func (r *PerSegmentIndexSnapshotTermFieldReader) TermBounds() index.BlockBounds {
 	return r.blockIter.TermBounds()

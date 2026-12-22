@@ -257,6 +257,7 @@ func (s *PerSegmentTermSearcher) collectScored(ctx context.Context,
 		exact := skipping && !r.HasDeletions()
 		skipped := false
 		var target uint32 // the next block holds the first match >= target
+		sb := segmentBound(s.scorer, r)
 		// the bound of the last block looked at: neighbors tend to have the same
 		var bound struct {
 			freq    uint32
@@ -277,7 +278,7 @@ func (s *PerSegmentTermSearcher) collectScored(ctx context.Context,
 				if !bound.valid || bound.freq != bd.MaxFreq || bound.norm != bd.MaxNorm ||
 					bound.bounded != bd.FreqBounded {
 					bound.freq, bound.norm, bound.bounded = bd.MaxFreq, bd.MaxNorm, bd.FreqBounded
-					bound.ub = s.scorer.UpperBound(bd.MaxFreq, bd.MaxNorm, bd.FreqBounded)
+					bound.ub = s.scorer.UpperBoundIn(&sb, bd.MaxFreq, bd.MaxNorm, bd.FreqBounded)
 					bound.valid = true
 				}
 				if thr, full := h.Threshold(); full && bound.ub <= thr {
@@ -456,4 +457,20 @@ func (s *PerSegmentTermSearcher) Close() error {
 
 func (s *PerSegmentTermSearcher) Min() int {
 	return 0
+}
+
+// boundRefAvgReporter is a reader that can tell the average field length that
+// the pairs of its skip entries were picked at.
+type boundRefAvgReporter interface {
+	BoundRefAvgLen() (float64, bool)
+}
+
+// segmentBound is how the pairs of the reader's segment are turned into bounds.
+func segmentBound(sc *scorer.PerSegmentTermScorer, r any) scorer.SegmentBound {
+	if rr, ok := r.(boundRefAvgReporter); ok {
+		if avg, ok := rr.BoundRefAvgLen(); ok {
+			return sc.SegmentBoundAt(avg)
+		}
+	}
+	return scorer.SaturatedBound()
 }

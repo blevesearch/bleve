@@ -164,6 +164,70 @@ func (s *PerSegmentTermScorer) Prunable() bool {
 // above its bound.
 const boundSlack = 1e-5
 
+// SegmentBound is how the pairs of one segment's skip entries are turned into
+// bounds (see UpperBoundIn). The pair of a block is the posting that scores
+// highest at the average field length of the segment it was written in, which
+// is not the average a query scores at. Scored at the query's average, the
+// pair may not be the block's best any more, and then its score isn't a bound.
+//
+// Write a score as C/(1+R), with C = idf*k1 and R = k1*(1-b+b*len/avg)/tf':
+// the best posting is the one with the least R. Going from the segment's
+// average A to the query's A' multiplies the length part of every posting's R by
+// A/A' and leaves the rest: if A' >= A, every R shrinks by at most that much, so
+// with alpha = min(1, A/A'), R'(d) >= alpha*R(d) >= alpha*R(pair) for every posting
+// d. So C/(1+alpha*R(pair)), with R(pair) at the segment's own average, bounds the
+// block at the query's: a single pair is enough whatever the two averages.
+type SegmentBound struct {
+	alpha  float32 // min(1, segment average / query average), rounded down
+	invAvg float32 // 1 / the average R(pair) is worked out at, rounded down
+	// saturate: the pairs can't be used (the segment's average isn't known):
+	// nothing short of the saturation limit bounds a block
+	saturate bool
+}
+
+// QueryBound is the SegmentBound that scores a pair at the query's own
+// average, as the pairs were used before the correction: a bound only where
+// the averages agree.
+func (s *PerSegmentTermScorer) QueryBound() SegmentBound {
+	return SegmentBound{alpha: 1, invAvg: s.kInvAvg}
+}
+
+// SegmentBoundAt is the SegmentBound of a segment whose pairs were picked at
+// the average field length refAvg.
+func (s *PerSegmentTermScorer) SegmentBoundAt(refAvg float64) SegmentBound {
+	if !(refAvg > 0) || !(s.avgDocLength > 0) {
+		return SegmentBound{saturate: true}
+	}
+	alpha := min(1, refAvg/s.avgDocLength)
+	// both are rounded down a hair: a smaller alpha or 1/avg makes the bound higher
+	return SegmentBound{alpha: float32(alpha * (1 - 1e-6)), invAvg: float32(1 / refAvg * (1 - 1e-6))}
+}
+
+// SaturatedBound is the SegmentBound of a segment whose pairs can't be used.
+func SaturatedBound() SegmentBound { return SegmentBound{saturate: true} }
+
+// UpperBoundIn is UpperBound for a pair of the segment of sb: C/(1+alpha*R(pair)),
+// R at the segment's average. It is the score the kernel gives the pair with
+// idf/alpha for idf, alpha*k1 for k1 and the segment's average, which is
+// idf*k1*tf'/(tf' + alpha*k1*(1-b+b*len/A)).
+func (s *PerSegmentTermScorer) UpperBoundIn(sb *SegmentBound, maxFreq uint32, maxNorm float32, freqBounded bool) float32 {
+	if sb.saturate {
+		freqBounded = false
+	}
+	if !freqBounded || s.avgDocLength <= 0 || (sb.alpha == 1 && sb.invAvg == s.kInvAvg) {
+		return s.UpperBound(maxFreq, maxNorm, freqBounded)
+	}
+	if !s.Prunable() {
+		return float32(math.Inf(1))
+	}
+	bound := simd.BM25_32One(maxFreq, maxNorm, s.kIdf/sb.alpha, sb.alpha*s.kK1, s.kOneMinusB, s.kB,
+		sb.invAvg, s.kQueryWeight)
+	if math.IsInf(float64(bound), 0) || bound != bound {
+		return float32(math.Inf(1))
+	}
+	return bound * (1 + boundSlack)
+}
+
 // UpperBound is a bound on the score of any posting whose frequency is at most
 // maxFreq and whose norm factor is at most maxNorm. A score rises with both, so
 // that of the pair is one.
