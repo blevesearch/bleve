@@ -17,6 +17,7 @@ package searcher
 import (
 	"context"
 	"fmt"
+	"math/rand"
 	"sort"
 	"testing"
 
@@ -523,4 +524,91 @@ func forEachConjunctionAlgo(t *testing.T, f func(t *testing.T)) {
 			f(t)
 		})
 	}
+}
+
+func TestPerSegmentConjunctionMatchesOracle(t *testing.T) {
+	forEachConjunctionAlgo(t, testPerSegmentConjunctionMatchesOracle)
+}
+
+// The soundness of a conjunction's windows, checked head on: whatever doc a
+// window starts at, no posting of any of the terms inside it may score more than
+// the block max that the window's bounds give the term. That's what lets a
+// whole window be skipped; a window that went past the end of one of the
+// terms' blocks would break it.
+func TestPerSegmentConjunctionWindowBoundsHold(t *testing.T) {
+	for _, regime := range []struct {
+		outlierOneIn int
+		seed         int64
+	}{{40, 41}, {300, 42}, {3000, 43}} {
+		fx := newPerSegFixture(t, perSegFixtureOpts{segments: 2, docsPerSeg: 4000, seed: regime.seed, outlierOneIn: regime.outlierOneIn})
+		rnd := rand.New(rand.NewSource(regime.seed))
+		for _, model := range []string{index.DefaultScoringModel, index.BM25Scoring} {
+			for _, terms := range [][]string{{"alpha", "bravo"}, {"alpha", "echo"}, {"bravo", "charlie", "delta"}, {"alpha", "bravo", "charlie", "echo"}} {
+				_, ots := conjunctionBuilder()(fx, terms, true, model)
+				// the postings of every term, by segment
+				for seg := 0; seg < len(ots[0].Readers()); seg++ {
+					var curs []*termCursor
+					var postings [][]cursorPosting
+					complete := true
+					for idx, ot := range ots {
+						if ot.Readers()[seg] == nil {
+							complete = false
+							break
+						}
+						postings = append(postings, postingsOf(t, ot, seg))
+						_ = idx
+					}
+					if !complete {
+						continue
+					}
+					// fresh cursors, as the oracle drained the readers
+					_, cts := conjunctionBuilder()(fx, terms, true, model)
+					for idx, ct := range cts {
+						curs = append(curs, newTermCursor(idx, ct.Readers()[seg], ct.Scorer(), true))
+					}
+					order := append([]*termCursor(nil), curs...)
+					sort.Slice(order, func(i, j int) bool { return order[i].cost < order[j].cost })
+					leader, secs := order[0], order[1:]
+					postingsOfCursor := func(c *termCursor) []cursorPosting { return postings[c.idx] }
+
+					bms := make([]float32, len(secs))
+					for trial := 0; trial < 120; trial++ {
+						lp := postingsOfCursor(leader)
+						doc := lp[rnd.Intn(len(lp))].doc
+						if rnd.Intn(3) == 0 {
+							doc = uint32(rnd.Intn(4000))
+						}
+						windowEnd, _, ok := conjunctionWindow(leader, secs, doc, bms)
+						if !ok {
+							continue
+						}
+						if windowEnd < doc {
+							t.Fatalf("window [%d,%d] is empty", doc, windowEnd)
+						}
+						for _, c := range append([]*termCursor{leader}, secs...) {
+							bm := c.BlockMaxScore()
+							for _, p := range postingsOfCursor(c) {
+								if p.doc >= doc && p.doc <= windowEnd && p.score > bm {
+									t.Fatalf("%s %v seg %d: window [%d,%d]: doc %d scores %v above the block max %v",
+										model, terms, seg, doc, windowEnd, p.doc, p.score, bm)
+								}
+							}
+						}
+					}
+				}
+				for _, ot := range ots {
+					_ = ot.Close()
+				}
+			}
+		}
+	}
+}
+
+// The conjunction's windows end where the first block of any of its terms
+// does. The way to get that wrong only shows up in a layout where a term's next
+// block is much hotter than the one before it, so this one asks small top-k of
+// few terms, over corpora of rare outliers, as often as it can: the oracle of a
+// term set is worked out once, and kept.
+func TestPerSegmentConjunctionWindowStress(t *testing.T) {
+	forEachConjunctionAlgo(t, testPerSegmentConjunctionWindowStress)
 }

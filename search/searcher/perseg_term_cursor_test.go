@@ -149,3 +149,86 @@ func TestTermCursorSeek(t *testing.T) {
 // score a little higher: by a fraction of a percent here. Beyond a few percent it
 // is a bug, not the average.
 const boundTolerance = 0.03
+
+// ShallowSeek bounds the scores of the block that has the target without
+// disturbing the cursor, however it's mixed with Advance and Seek
+func TestTermCursorShallowSeek(t *testing.T) {
+	forEachFixtureTerm(t, func(t *testing.T, fx *perSegFixture, term, model string) {
+		oracle := fx.termSearcher(term, true, model)
+		cursors := fx.termSearcher(term, true, model)
+		defer func() { _ = oracle.Close(); _ = cursors.Close() }()
+		rnd := rand.New(rand.NewSource(91))
+
+		for seg, r := range cursors.Readers() {
+			if r == nil {
+				continue
+			}
+			want := postingsOf(t, oracle, seg)
+			c := newTermCursor(0, r, cursors.Scorer(), true)
+			if float64(c.MaxScore()) < (1-boundTolerance)*float64(func() float32 {
+				var m float32
+				for _, p := range want {
+					m = max(m, p.score)
+				}
+				return m
+			}()) {
+				t.Fatalf("seg %d: max score %v below a posting's", seg, c.MaxScore())
+			}
+
+			pos := 0 // where the cursor is, in want
+			for c.Doc() != noMoreDocs {
+				if c.Doc() != want[pos].doc {
+					t.Fatalf("seg %d: cursor on %d, want %d", seg, c.Doc(), want[pos].doc)
+				}
+
+				// look at faraway blocks
+				for k := rnd.Intn(4); k > 0; k-- {
+					target := c.Doc() + uint32(rnd.Intn(1500))
+					c.ShallowSeek(target)
+					last := c.LastDocInBlock()
+					if last != noMoreDocs && last < target {
+						t.Fatalf("seg %d: block of %d ends at %d", seg, target, last)
+					}
+					bm := c.BlockMaxScore()
+					// the bound holds for every posting from target to the block's end
+					for _, p := range want {
+						if p.doc >= target && p.doc <= last && float64(p.score) > (1+boundTolerance)*float64(bm) {
+							t.Fatalf("seg %d: doc %d scores %v above the block max %v of the block %d..%d",
+								seg, p.doc, p.score, bm, target, last)
+						}
+					}
+					if last == noMoreDocs {
+						for _, p := range want {
+							if p.doc >= target {
+								t.Fatalf("seg %d: no block for %d, but doc %d exists", seg, target, p.doc)
+							}
+						}
+					}
+				}
+
+				// carry on, one way or the other
+				if rnd.Intn(3) == 0 {
+					step := 1 + rnd.Intn(60)
+					wantPos := min(pos+step, len(want))
+					target := want[min(wantPos, len(want)-1)].doc
+					if wantPos >= len(want) {
+						target = c.Doc() + 100000
+					}
+					c.Seek(target)
+					pos = wantPos
+				} else {
+					c.Advance()
+					pos++
+				}
+				if pos >= len(want) {
+					if c.Doc() != noMoreDocs {
+						t.Fatalf("seg %d: cursor on %d past the last posting", seg, c.Doc())
+					}
+				}
+			}
+			if pos < len(want) {
+				t.Fatalf("seg %d: the cursor stopped at posting %d of %d", seg, pos, len(want))
+			}
+		}
+	})
+}

@@ -20,6 +20,7 @@ import (
 
 	"github.com/blevesearch/bleve/v2/search"
 	"github.com/blevesearch/bleve/v2/search/query"
+	"github.com/blevesearch/bleve/v2/search/searcher"
 	index "github.com/blevesearch/bleve_index_api"
 )
 
@@ -213,5 +214,13 @@ func TestPerSegmentSearchMatchesRegularSearchOnLargeSegments(t *testing.T) {
 	idx, cleanup := buildSortBenchIndex(t, 100000, 8, "bm25")
 	defer cleanup()
 
-	compareOnLargeSegments(t, idx)
+	// by what fits best, and with the ANDs done by the candidates of their leader (a
+	// leader that is far rarer than the others is, anyway)
+	for _, algo := range []string{"auto", "candidate"} {
+		t.Run(algo, func(t *testing.T) {
+			restore := searcher.SetPerSegmentConjunctionAlgo(algo, 0)
+			defer restore()
+			compareOnLargeSegments(t, idx)
+		})
+	}
 }
