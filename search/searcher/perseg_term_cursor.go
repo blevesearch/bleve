@@ -66,6 +66,9 @@ type termCursor struct {
 	cost     uint64
 	err      error
 
+	// sb turns the pairs of the segment's skip entries into bounds
+	sb scorer.SegmentBound
+
 	// boundMemo is what the bounds of the last block ShallowSeek looked at can score
 	boundMemo struct {
 		freq    uint32
@@ -101,8 +104,9 @@ func newTermCursor(idx int, r index.PerSegmentTermFieldReader,
 		cost:   r.Count(),
 	}
 	if scored {
+		t.sb = segmentBound(sc, r)
 		tb := r.TermBounds()
-		t.maxScore = sc.UpperBound(tb.MaxFreq, tb.MaxNorm, tb.FreqBounded)
+		t.maxScore = sc.UpperBoundIn(&t.sb, tb.MaxFreq, tb.MaxNorm, tb.FreqBounded)
 	}
 	t.seekBlock(0)
 	return t
@@ -267,7 +271,7 @@ func (t *termCursor) ShallowSeek(target uint32) {
 	if bd := &t.shallow; !t.boundMemo.valid || t.boundMemo.freq != bd.MaxFreq ||
 		t.boundMemo.norm != bd.MaxNorm || t.boundMemo.bounded != bd.FreqBounded {
 		t.boundMemo.freq, t.boundMemo.norm, t.boundMemo.bounded = bd.MaxFreq, bd.MaxNorm, bd.FreqBounded
-		t.boundMemo.ub = t.scorer.UpperBound(bd.MaxFreq, bd.MaxNorm, bd.FreqBounded)
+		t.boundMemo.ub = t.scorer.UpperBoundIn(&t.sb, bd.MaxFreq, bd.MaxNorm, bd.FreqBounded)
 		t.boundMemo.valid = true
 	}
 	t.shallowMax = t.boundMemo.ub
@@ -326,23 +330,23 @@ type blockBoundsSource interface {
 // score, as the best of the bounds of the blocks that cover them, and the last
 // doc of the last of those blocks. ok is false if there's no block from start on.
 func (t *termCursor) boundUpTo(start uint32, target uint64) (bound float32, last uint32, ok bool) {
-	return boundUpTo(t.reader, t.scorer, start, target)
+	return boundUpTo(t.reader, t.scorer, &t.sb, start, target)
 }
 
-func boundUpTo(src blockBoundsSource, sc *scorer.PerSegmentTermScorer, start uint32,
+func boundUpTo(src blockBoundsSource, sc *scorer.PerSegmentTermScorer, sb *scorer.SegmentBound, start uint32,
 	target uint64) (bound float32, last uint32, ok bool) {
 	bd, ok := src.BoundsAt(start)
 	if !ok {
 		return 0, noMoreDocs, false
 	}
-	bound = sc.UpperBound(bd.MaxFreq, bd.MaxNorm, bd.FreqBounded)
+	bound = sc.UpperBoundIn(sb, bd.MaxFreq, bd.MaxNorm, bd.FreqBounded)
 	last = bd.LastDoc
 	for uint64(last) < target && last != noMoreDocs {
 		next, ok := src.BoundsAt(last + 1)
 		if !ok {
 			break
 		}
-		if b := sc.UpperBound(next.MaxFreq, next.MaxNorm, next.FreqBounded); b > bound {
+		if b := sc.UpperBoundIn(sb, next.MaxFreq, next.MaxNorm, next.FreqBounded); b > bound {
 			bound = b
 		}
 		last = next.LastDoc

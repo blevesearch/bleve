@@ -40,6 +40,7 @@ func (f fakeBlocks) BoundsAt(target uint32) (index.BlockBounds, bool) {
 // are what tells it from the bound of the first block alone.
 func TestBoundUpToIsTheBestOfTheBlocksInTheRange(t *testing.T) {
 	sc := scorer.NewPerSegmentTermScorer(1, 100000, 5000, 0)
+	qb := sc.QueryBound()
 	rnd := rand.New(rand.NewSource(4))
 	for trial := 0; trial < 300; trial++ {
 		var blocks fakeBlocks
@@ -76,7 +77,7 @@ func TestBoundUpToIsTheBestOfTheBlocksInTheRange(t *testing.T) {
 			}
 		}
 
-		got, gotLast, ok := boundUpTo(blocks, sc, start, target)
+		got, gotLast, ok := boundUpTo(blocks, sc, &qb, start, target)
 		if ok != found {
 			t.Fatalf("trial %d: ok=%v, want %v", trial, ok, found)
 		}
