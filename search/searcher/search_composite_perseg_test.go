@@ -312,6 +312,10 @@ func runCompositeChecks(t *testing.T, builder compositeBuilder, conjunction bool
 	}
 }
 
+func TestPerSegmentDisjunctionMatchesOracle(t *testing.T) {
+	runCompositeChecks(t, disjunctionBuilder(1), false, 1)
+}
+
 func testPerSegmentConjunctionMatchesOracle(t *testing.T) {
 	runCompositeChecks(t, conjunctionBuilder(), true, 0)
 }
@@ -416,6 +420,67 @@ func TestPerSegmentNestedComposites(t *testing.T) {
 			}
 		}
 		_ = math.Pi
+	}
+}
+
+// A stress test of the pruning: many random corpora, with outliers of all
+// densities, and many random queries over them, each checked against the
+// oracle. A wrongly skipped doc only matters when it belongs to the top hits,
+// which takes a particular layout of the postings; random ones find them.
+func TestPerSegmentPruningStress(t *testing.T) {
+	allTerms := []string{"alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "zulu"}
+	queries := 120
+	if testing.Short() {
+		queries = 30
+	}
+	pruned := map[bool]int{}
+	for seed := int64(1); seed <= 4; seed++ {
+		rnd := rand.New(rand.NewSource(seed * 7919))
+		outlier := []int{25, 150, 700, 3000}[seed-1]
+		// two of the four have segments of more than a window of docs (4096, and the
+		// 8192 of the outer window of MAXSCORE), where the edges of windows are crossed
+		fx := newPerSegFixture(t, perSegFixtureOpts{segments: 2 + int(seed%2),
+			docsPerSeg:  []int{2500, 9000, 2500, 9000}[seed-1],
+			deleteEvery: []int{0, 13, 0, 6}[seed-1], seed: seed, outlierOneIn: outlier})
+
+		for q := 0; q < queries; q++ {
+			// a random subset of the terms, in a random order
+			perm := rnd.Perm(len(allTerms))
+			n := 2 + rnd.Intn(5)
+			var terms []string
+			for _, i := range perm[:n] {
+				terms = append(terms, allTerms[i])
+			}
+			model := []string{index.DefaultScoringModel, index.BM25Scoring}[rnd.Intn(2)]
+			sz := []int{1, 2, 3, 5, 10}[rnd.Intn(5)]
+			from := rnd.Intn(2)
+
+			for _, conjunction := range []bool{false, true} {
+				builder := disjunctionBuilder(1)
+				if conjunction {
+					builder = conjunctionBuilder()
+				}
+				_, ots := builder(fx, terms, true, model)
+				oracle := compositeOracle(t, ots, conjunction, 1)
+				for _, ot := range ots {
+					_ = ot.Close()
+				}
+
+				s, _ := builder(fx, terms, true, model)
+				c := collect(t, s, fx, sz, from)
+				what := fmt.Sprintf("seed=%d outlier=%d conj=%v %s %v size=%d from=%d", seed, outlier, conjunction, model, terms, sz, from)
+				checkHits(t, what, c, best(oracle, from, sz), true)
+				if c.EarlyStopped() {
+					pruned[conjunction]++
+				} else if c.Total() != uint64(len(oracle)) {
+					t.Fatalf("%s: total %d, want %d", what, c.Total(), len(oracle))
+				}
+			}
+		}
+	}
+	t.Logf("searches that pruned: disjunctions %d, conjunctions %d", pruned[false], pruned[true])
+	if pruned[false] == 0 || pruned[true] == 0 {
+		t.Fatal("pruning never kicked in")
 	}
 }
 

@@ -169,6 +169,141 @@ func BenchmarkTermBlockSkipping(b *testing.B) {
 	}
 }
 
+// A plain OR of terms returns the regular path's hits whichever algorithm finds
+// them, on an index with many docs per segment so that the pruning has windows
+// of docs to work through.
+func TestPerSegmentDisjunctionAlgorithms(t *testing.T) {
+	queries := [][]string{
+		{"w0", "w1", "w2"},
+		{"w0", "w1", "w10", "w100", "hot"},
+		{"w0", "w400", "w900"},
+		{"common", "w3", "w50", "w600", "w700", "w800"},
+		{"w1", "w2", "w3", "w4", "w5", "w6", "w7", "w8", "w9", "w10"},
+		{"hot", "w997", "w998"},
+		{"w0", "nonexistent", "w1", "w5"},
+	}
+	for _, model := range []string{index.DefaultScoringModel, index.BM25Scoring} {
+		for _, deletions := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/deletions=%v", model, deletions), func(t *testing.T) {
+				idx, cleanup := skipTestIndex(t, model, deletions)
+				defer cleanup()
+				for _, algo := range []string{"maxscore", "wand"} {
+					restore := searcher.SetPerSegmentDisjunctionAlgo(algo)
+					for qi, terms := range queries {
+						for _, sz := range []struct{ size, from int }{{1, 0}, {10, 0}, {10, 30}, {200, 0}} {
+							what := fmt.Sprintf("%s %s deletions=%v query %d %v %+v", algo, model, deletions, qi, terms, sz)
+							mk := func() *SearchRequest {
+								qs := make([]query.Query, len(terms))
+								for i, term := range terms {
+									qs[i] = termQueryOn("body", term)
+								}
+								return NewSearchRequestOptions(query.NewDisjunctionQuery(qs), sz.size, sz.from, false)
+							}
+							old, got := runBothPaths(t, idx, mk, what)
+							compareCompositeResults(t, what, old, got)
+						}
+					}
+					restore()
+				}
+			})
+		}
+	}
+}
+
+// MAXSCORE has to return the best docs. For random ORs of terms, from very
+// common to very rare, the truth is the regular path's ranking of every match;
+// the top k of the per segment path must be the first k of it: the same score
+// at every rank (so the same docs, but for those that tie at the last rank),
+// and each doc the score it has in the truth.
+func TestPerSegmentMaxScoreRetrievesTheBestDocs(t *testing.T) {
+	vocab := []string{"hot", "common"}
+	for _, w := range []int{0, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233, 377, 610, 997} {
+		vocab = append(vocab, "w"+strconv.Itoa(w))
+	}
+	pruned := 0
+	checked := 0
+	for _, model := range []string{index.DefaultScoringModel, index.BM25Scoring} {
+		for _, deletions := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/deletions=%v", model, deletions), func(t *testing.T) {
+				idx, cleanup := skipTestIndex(t, model, deletions)
+				defer cleanup()
+				restore := searcher.SetPerSegmentDisjunctionAlgo("maxscore")
+				defer restore()
+
+				rnd := rand.New(rand.NewSource(99))
+				for qi := 0; qi < 40; qi++ {
+					terms := map[string]bool{}
+					for want := 2 + rnd.Intn(9); len(terms) < want; {
+						terms[vocab[rnd.Intn(len(vocab))]] = true
+					}
+					names := make([]string, 0, len(terms))
+					for name := range terms {
+						names = append(names, name)
+					}
+					mk := func(size int) *SearchRequest {
+						qs := make([]query.Query, len(names))
+						for i, name := range names {
+							qs[i] = termQueryOn("body", name)
+						}
+						return NewSearchRequestOptions(query.NewDisjunctionQuery(qs), size, 0, false)
+					}
+
+					perSegmentSearchEnabled.Store(false)
+					truth, err := idx.Search(mk(12000))
+					perSegmentSearchEnabled.Store(true)
+					if err != nil {
+						t.Fatal(err)
+					}
+					truthScore := make(map[string]float64, len(truth.Hits))
+					for _, h := range truth.Hits {
+						truthScore[h.ID] = h.Score
+					}
+
+					for _, k := range []int{1, 5, 10, 50} {
+						what := fmt.Sprintf("%s deletions=%v %v k=%d", model, deletions, names, k)
+						got, err := idx.Search(mk(k))
+						if err != nil {
+							t.Fatalf("%s: %v", what, err)
+						}
+						want := min(k, len(truth.Hits))
+						if len(got.Hits) != want {
+							t.Fatalf("%s: %d hits, want %d", what, len(got.Hits), want)
+						}
+						seen := map[string]bool{}
+						for i, h := range got.Hits {
+							if seen[h.ID] {
+								t.Fatalf("%s: doc %s twice", what, h.ID)
+							}
+							seen[h.ID] = true
+							if !sameScore(h.Score, truth.Hits[i].Score) {
+								t.Fatalf("%s: rank %d scores %v, the best doc at that rank scores %v",
+									what, i, h.Score, truth.Hits[i].Score)
+							}
+							if ts, ok := truthScore[h.ID]; !ok || !sameScore(h.Score, ts) {
+								t.Fatalf("%s: doc %s scores %v, it is %v (a match: %v) in the truth",
+									what, h.ID, h.Score, ts, ok)
+							}
+						}
+						if got.TotalRelation == TotalRelationGte {
+							pruned++
+							if got.Total > truth.Total {
+								t.Fatalf("%s: total %d above the real %d", what, got.Total, truth.Total)
+							}
+						} else if got.Total != truth.Total {
+							t.Fatalf("%s: exact total %d, want %d", what, got.Total, truth.Total)
+						}
+						checked++
+					}
+				}
+			})
+		}
+	}
+	t.Logf("%d searches checked, %d of them pruned", checked, pruned)
+	if pruned == 0 {
+		t.Fatalf("nothing was pruned: the test doesn't test the pruning")
+	}
+}
+
 // A plain OR of terms that is read match by match (the generic loop, which is what
 // the collection of a sort other than by score is made of) finds every match, with
 // the score the regular path gives it, and counts them all: it is the best k of the
