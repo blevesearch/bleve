@@ -405,6 +405,19 @@ func (i *indexImpl) runKnnCollector(ctx context.Context, req *SearchRequest, rea
 			knnFilterResults[idx] = nil
 			continue
 		}
+		// In a nested index the filter can match documents at any level of the
+		// hierarchy, which must be mapped onto the vector field's level.
+		nestedFilter, err := newNestedKNNFilter(ctx, reader, i.m, knnReq.Field, filterQ)
+		if err != nil {
+			return nil, err
+		}
+		if nestedFilter != nil {
+			knnFilterResults[idx], err = nestedFilter.EligibleSelector(filterQ)
+			if err != nil {
+				return nil, err
+			}
+			continue
+		}
 		// Applies to all supported types of queries.
 		filterSearcher, err := filterQ.Searcher(ctx, reader, i.m, search.SearcherOptions{
 			Score: "none", // just want eligible hits --> don't compute scores if not needed
