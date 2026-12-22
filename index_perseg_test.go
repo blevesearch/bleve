@@ -521,3 +521,38 @@ func TestPerSegmentCollectorPrunes(t *testing.T) {
 		}
 	}
 }
+
+func TestPerSegmentSearchMatchesRegularSearch(t *testing.T) {
+	for _, model := range []string{index.DefaultScoringModel, index.BM25Scoring} {
+		t.Run(model, func(t *testing.T) {
+			idx, cleanup := perSegmentTestIndex(t, model, nil)
+			defer cleanup()
+
+			segments, anyDeleted := segmentCountAndDeletions(t, idx)
+			if segments < 5 || !anyDeleted {
+				t.Fatalf("test index needs many segments with deletions, has %d segments (deletions: %v)",
+					segments, anyDeleted)
+			}
+
+			terms := []string{"common", "even", "five", "mid", "dup", "rare", "alpha", "theta", "missing"}
+			sizes := []struct{ size, from int }{
+				{10, 0}, {10, 7}, {1, 0}, {0, 0}, {3, 1}, {50, 100}, {5000, 0}, {10, 5000}, {11, 0}, {200, 0},
+			}
+			for _, term := range terms {
+				for _, sz := range sizes {
+					for _, boost := range []float64{0, 2.5} {
+						c := perSegmentSearchCase{field: "body", term: term, boost: boost, size: sz.size, from: sz.from}
+						what := fmt.Sprintf("%s %+v", model, c)
+						old, got := runBothPaths(t, idx, c.request, what)
+						compareSearchResults(t, what, old, got)
+					}
+				}
+			}
+
+			// the default search field, _all
+			c := perSegmentSearchCase{term: "common", size: 25}
+			old, got := runBothPaths(t, idx, c.request, model+" _all")
+			compareSearchResults(t, model+" _all", old, got)
+		})
+	}
+}

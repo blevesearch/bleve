@@ -191,3 +191,24 @@ func TestPerSegmentSearchThroughAnAlias(t *testing.T) {
 		}
 	}
 }
+
+// The other tests compare the two paths on an index of 1600 documents, in segments
+// of 200. This is the same comparison on segments past the sizes at which the
+// algorithms work in windows (4096 and 8192 docs), with sort values of a thousand
+// distinct strings and a million distinct numbers, and postings of a hundred
+// thousand docs: every kind of request the path serves, against the regular path.
+func TestPerSegmentSearchMatchesRegularSearchOnLargeSegments(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds an index of 100000 documents")
+	}
+	if raceDetectorOn {
+		// the regular path's searches over 100000 documents take minutes with the
+		// race detector on; the algorithms are raced by the tests of the searcher
+		// package and the smaller ones of this one
+		t.Skip("100000 documents under the race detector takes minutes")
+	}
+	idx, cleanup := buildSortBenchIndex(t, 100000, 8, "bm25")
+	defer cleanup()
+
+	compareOnLargeSegments(t, idx)
+}

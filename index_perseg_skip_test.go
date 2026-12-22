@@ -15,6 +15,7 @@
 package bleve
 
 import (
+	"fmt"
 	"math/rand"
 	"strconv"
 	"strings"
@@ -160,5 +161,55 @@ func BenchmarkTermBlockSkipping(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// A lone scored term skips the blocks that can't make the top hits. What it
+// returns is the regular path's: the same hits and max score, an exact total
+// when no segment has deletions, and, with deletions, a total that is a lower
+// bound and says so.
+func TestPerSegmentTermBlockSkipping(t *testing.T) {
+	for _, model := range []string{index.DefaultScoringModel, index.BM25Scoring} {
+		for _, deletions := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/deletions=%v", model, deletions), func(t *testing.T) {
+				idx, cleanup := skipTestIndex(t, model, deletions)
+				defer cleanup()
+
+				segments, anyDeleted := segmentCountAndDeletions(t, idx)
+				if segments < 3 || anyDeleted != deletions {
+					t.Fatalf("test index has %d segments (deletions: %v)", segments, anyDeleted)
+				}
+
+				var skippedSome bool
+				for _, term := range []string{"hot", "common", "w0", "w1", "w7", "w50", "w400"} {
+					for _, sz := range []struct{ size, from int }{{1, 0}, {10, 0}, {10, 25}, {100, 0}, {1000, 0}, {0, 0}} {
+						what := fmt.Sprintf("%s %s deletions=%v %+v", model, term, deletions, sz)
+						mk := func() *SearchRequest {
+							return NewSearchRequestOptions(termQueryOn("body", term), sz.size, sz.from, false)
+						}
+						old, got := runBothPaths(t, idx, mk, what)
+						compareSearchResults(t, what, old, got)
+
+						if got.TotalRelation == TotalRelationGte {
+							skippedSome = true
+							if !deletions {
+								t.Fatalf("%s: a total that's a lower bound without any deletion", what)
+							}
+						}
+						if sz.size == 0 && got.TotalRelation != TotalRelationEq {
+							t.Fatalf("%s: a search without hits has to count exactly", what)
+						}
+						// the answer is what it is, with or without the skipping
+						if got.MaxScore != 0 && !sameScore(old.MaxScore, got.MaxScore) {
+							t.Fatalf("%s: max score %v, want %v", what, got.MaxScore, old.MaxScore)
+						}
+					}
+				}
+				// tf-idf is not pruned: the skip data bounds bm25 scores only
+				if deletions && !skippedSome && model == index.BM25Scoring {
+					t.Fatalf("no search skipped a block: the test has nothing to test")
+				}
+			})
+		}
 	}
 }
