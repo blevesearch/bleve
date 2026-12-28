@@ -1102,7 +1102,12 @@ func (i *indexImpl) SearchInContext(ctx context.Context, req *SearchRequest) (sr
 		}
 	case psColl != nil:
 		// the searcher drives, and the collector is told what it finds
-		err = search.CollectPerSegment(ctx, psSearcher, psColl, collector.CheckDoneEvery)
+		var stopAfter int
+		if req.Score == ScoreNone {
+			// any size+from matches will do, as they do for the regular path
+			stopAfter = req.Size + req.From
+		}
+		err = search.CollectPerSegment(ctx, psSearcher, psColl, stopAfter, collector.CheckDoneEvery)
 		if err == nil {
 			err = psColl.Finish(ctx, psSearcher, indexReader)
 		}

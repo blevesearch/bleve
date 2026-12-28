@@ -100,7 +100,9 @@ type OptimizedPerSegmentSearcher interface {
 	PerSegmentSearcher
 
 	// CanCollectOptimized reports whether the searcher can do the collection
-	// itself. If it can't, the collector falls back to NextMatch.
+	// itself. If it can't, the collector falls back to NextMatch. It isn't asked
+	// to if no hits are wanted (a Limit() of 0): that is a count, and NextMatch
+	// is what counts.
 	CanCollectOptimized() bool
 
 	// CollectOptimized collects every match of the searcher into the collector:

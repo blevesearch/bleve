@@ -53,8 +53,9 @@ func init() {
 // search on the same searcher -- same order, ties going to the lower doc
 // number, same total unless it pruned -- with scores within float32 precision.
 // A search without scores comes out as the first N matches in doc order (all
-// scores are 0, and ties go to the lower doc number), with the exact total. Hits
-// can be explained (see SetExplain).
+// scores are 0, and ties go to the lower doc number); it can stop once it has them
+// (see search.CollectPerSegment), the total being a lower bound then. Hits can be
+// explained (see SetExplain).
 //
 // Descending score is the only order it serves, and it doesn't count facets or
 // page after a hit: both need every match, which it may skip. Those searches are

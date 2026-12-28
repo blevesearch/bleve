@@ -71,16 +71,20 @@ type PerSegmentCollector interface {
 }
 
 // CollectPerSegment lets a searcher fill the collector: by its optimized path if
-// it has one that can serve the search, and otherwise by being drained. A runtime
-// error in an algorithm of the searcher is returned as the error of the search,
-// see RecoverPerSegmentPanic.
+// it has one that can serve the search, and otherwise by being drained. A search
+// for no hits is always drained: it is a count, and every match is visited. A
+// runtime error in an algorithm of the searcher is returned as the error of the
+// search, see RecoverPerSegmentPanic.
+//
+// stopAfter is how many matches are enough for a search that has no scores, as any
+// of them will do; 0 is for a search that needs them all.
 func CollectPerSegment(ctx context.Context, searcher PerSegmentSearcher,
-	coll PerSegmentCollector, checkDoneEvery uint64) (err error) {
+	coll PerSegmentCollector, stopAfter int, checkDoneEvery uint64) (err error) {
 	defer RecoverPerSegmentPanic(&err)
-	if opt, ok := searcher.(OptimizedPerSegmentSearcher); ok && opt.CanCollectOptimized() {
+	if opt, ok := searcher.(OptimizedPerSegmentSearcher); ok && coll.Limit() > 0 && opt.CanCollectOptimized() {
 		return opt.CollectOptimized(ctx, coll)
 	}
-	return DrainPerSegmentSearcher(ctx, searcher, coll, checkDoneEvery)
+	return DrainPerSegmentSearcher(ctx, searcher, coll, stopAfter, checkDoneEvery)
 }
 
 // RecoverPerSegmentPanic turns a runtime error panic into the error of a collection,
@@ -104,9 +108,10 @@ func RecoverPerSegmentPanic(err *error) {
 
 // DrainPerSegmentSearcher is the generic collection: ask the searcher for its
 // next match until there are none, offering each to the heap of its segment.
-// Every match is visited and counted.
+// Every match is visited and counted, or the first stopAfter if that is not 0: the
+// total is then a lower bound.
 func DrainPerSegmentSearcher(ctx context.Context, searcher PerSegmentSearcher,
-	coll PerSegmentCollector, checkDoneEvery uint64) error {
+	coll PerSegmentCollector, stopAfter int, checkDoneEvery uint64) error {
 	var (
 		seg      = -1 // the segment being read, whose matches are counted
 		h        *PerSegmentHeap
@@ -157,11 +162,15 @@ func DrainPerSegmentSearcher(ctx context.Context, searcher PerSegmentSearcher,
 
 		// Matches come in ascending doc order, so one that ties the worst hit
 		// kept ranks below it: only a better score gets in.
-		if full && m.Score <= thr {
-			continue
+		if !full || m.Score > thr {
+			h.Offer(PerSegmentHit{Score: m.Score, Doc: m.Doc, Ord: ord, Seg: uint32(seg)})
+			thr, full = h.Threshold()
 		}
-		h.Offer(PerSegmentHit{Score: m.Score, Doc: m.Doc, Ord: ord, Seg: uint32(seg)})
-		thr, full = h.Threshold()
+		if stopAfter > 0 && seen >= uint64(stopAfter) {
+			coll.MarkPruned()
+			flush()
+			return nil
+		}
 	}
 }
 

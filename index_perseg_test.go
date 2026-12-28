@@ -489,7 +489,7 @@ func booleanOf(must, should, mustNot []query.Query, minShould float64) *query.Bo
 // hits.
 func collectPerSegment(ctx context.Context, c *collector.PerSegmentTopNCollector,
 	s search.PerSegmentSearcher, reader index.IndexReader) error {
-	if err := search.CollectPerSegment(ctx, s, c, collector.CheckDoneEvery); err != nil {
+	if err := search.CollectPerSegment(ctx, s, c, 0, collector.CheckDoneEvery); err != nil {
 		return err
 	}
 	return c.Finish(ctx, s, reader)

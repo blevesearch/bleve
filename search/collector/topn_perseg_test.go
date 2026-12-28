@@ -208,7 +208,7 @@ func TestHitSlabHitsAreIndependent(t *testing.T) {
 // hits.
 func collectPerSegment(ctx context.Context, c *PerSegmentTopNCollector,
 	s search.PerSegmentSearcher, reader index.IndexReader) error {
-	if err := search.CollectPerSegment(ctx, s, c, CheckDoneEvery); err != nil {
+	if err := search.CollectPerSegment(ctx, s, c, 0, CheckDoneEvery); err != nil {
 		return err
 	}
 	return c.Finish(ctx, s, reader)

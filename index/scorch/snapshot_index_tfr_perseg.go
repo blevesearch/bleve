@@ -93,14 +93,6 @@ func (r *PerSegmentIndexSnapshotTermFieldReader) Count() uint64 { return r.count
 // postings are all live, and Count is exactly the number of matches.
 func (r *PerSegmentIndexSnapshotTermFieldReader) HasDeletions() bool { return r.hasDeletions }
 
-// LiveCount is the exact number of documents of this segment having the term,
-// deletions discounted. It costs next to nothing if the segment has no
-// deletions among them, and otherwise it has to walk the doc numbers of the
-// postings.
-func (r *PerSegmentIndexSnapshotTermFieldReader) LiveCount() (uint64, error) {
-	return r.blockIter.LiveCount()
-}
-
 // BoundsAt are the bounds of the first block whose last doc is >= target, and
 // whether there is one. It decodes nothing and doesn't move the reader, so it
 // can be asked about any target.
