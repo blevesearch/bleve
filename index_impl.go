@@ -908,8 +908,9 @@ func (i *indexImpl) SearchInContext(ctx context.Context, req *SearchRequest) (sr
 	// serves, is searched by a searcher of its own (which is not a Searcher) and its
 	// own collector; any other by the regular searcher and the TopN collector.
 	var psSearcher search.PerSegmentSearcher
+	var psStreamColl *collector.PerSegmentStreamCollector
 	if perSegmentSearchEligible(ctx, req, fts, contextScoreFusionKeyExists || rescorer != nil) {
-		psSearcher, err = perSegmentSearcherFor(ctx, req, indexReader, i.m, searcherOptions)
+		psSearcher, psStreamColl, err = perSegmentSearcherFor(ctx, req, indexReader, i.m, searcherOptions)
 		if err != nil {
 			return nil, err
 		}
@@ -934,14 +935,15 @@ func (i *indexImpl) SearchInContext(ctx context.Context, req *SearchRequest) (sr
 	}
 
 	// The regular collector drives the search: it asks the searcher for its matches.
-	// The per segment path has two collectors. The one that serves descending score
+	// The per segment path has three collectors. One gives every match to the document
+	// match handler of the application, if there is one. The one that serves descending score
 	// is passive: the searcher drives, and puts what it finds in it (see
 	// search.PerSegmentCollector). The one that serves every other order, and
 	// facets, needs every match, and drives: it pulls them from the searcher.
 	var coll *collector.TopNCollector
 	var psColl *collector.PerSegmentTopNCollector
 	var psSortedColl *collector.PerSegmentSortedCollector
-	if psSearcher != nil {
+	if psSearcher != nil && psStreamColl == nil {
 		// scores that were asked not to be computed have no explanation to give
 		explain := req.Explain && req.Score != ScoreNone
 		if perSegmentCollectorPrunes(req) {
@@ -956,7 +958,7 @@ func (i *indexImpl) SearchInContext(ctx context.Context, req *SearchRequest) (sr
 				psSortedColl.SetSearchAfter(req.SearchAfter)
 			}
 		}
-	} else {
+	} else if psSearcher == nil {
 		topNCollectorsBuilt.Add(1)
 		coll, err = i.buildTopNCollector(ctx, req, indexReader)
 		if err != nil {
@@ -1053,6 +1055,8 @@ func (i *indexImpl) SearchInContext(ctx context.Context, req *SearchRequest) (sr
 	switch {
 	case coll != nil:
 		memNeeded = memNeededForSearch(req, searcher.Size(), searcher.DocumentMatchPoolSize(), coll.Size())
+	case psStreamColl != nil:
+		memNeeded = memNeededForSearch(req, psSearcher.Size(), 0, psStreamColl.Size())
 	case psColl != nil:
 		// a per segment search has no pool of DocumentMatches
 		memNeeded = memNeededForSearch(req, psSearcher.Size(), 0, psColl.Size())
@@ -1089,6 +1093,12 @@ func (i *indexImpl) SearchInContext(ctx context.Context, req *SearchRequest) (sr
 		if err == nil {
 			hits, total, maxScore = coll.Results(), coll.Total(), coll.MaxScore()
 			earlyStopped, facetResults = coll.EarlyStopped(), coll.FacetResults()
+		}
+	case psStreamColl != nil:
+		err = psStreamColl.Stream(ctx, psSearcher, indexReader)
+		if err == nil {
+			hits, total, maxScore = psStreamColl.Results(), psStreamColl.Total(), psStreamColl.MaxScore()
+			earlyStopped = psStreamColl.EarlyStopped()
 		}
 	case psColl != nil:
 		// the searcher drives, and the collector is told what it finds
