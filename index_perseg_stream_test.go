@@ -29,8 +29,10 @@ import (
 // streamTestQueries are the queries that are streamed on both paths.
 func streamTestQueries() map[string]func() query.Query {
 	return map[string]func() query.Query{
-		"term":         func() query.Query { return termQueryOn("body", "common") },
-		"no such term": func() query.Query { return termQueryOn("body", "nothing") },
+		"term":          func() query.Query { return termQueryOn("body", "common") },
+		"no such term":  func() query.Query { return termQueryOn("body", "nothing") },
+		"and":           func() query.Query { return query.NewConjunctionQuery(terms("common", "even")) },
+		"and, one rare": func() query.Query { return query.NewConjunctionQuery(terms("common", "rare")) },
 	}
 }
 

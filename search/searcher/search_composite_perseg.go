@@ -184,9 +184,9 @@ func (b *perSegBase) nextMatch(makeCursor func(seg int) docCursor) (search.PerSe
 	}
 }
 
-// drainCursor offers every match of a segment to the collector: what's done when
-// there is nothing to prune with. Every match is visited and counted.
-func drainCursor(ctx context.Context, coll search.PerSegmentCollector, seg int, c docCursor, scored bool) error {
+// drainCursor offers every match of a segment, with its score, to the collector:
+// what's done when there is nothing to prune with. Every match is visited and counted.
+func drainCursor(ctx context.Context, coll search.PerSegmentCollector, seg int, c docCursor) error {
 	defer releaseCursor(c)
 	h := coll.Heap(seg)
 	offset := c.Offset()
@@ -202,12 +202,9 @@ func drainCursor(ctx context.Context, coll search.PerSegmentCollector, seg int, 
 			default:
 			}
 		}
-		var score float32
-		if scored {
-			score = c.Score()
-			if score > maxScore {
-				maxScore = score
-			}
+		score := c.Score()
+		if score > maxScore {
+			maxScore = score
 		}
 		if !full || score > thr {
 			h.Offer(search.PerSegmentHit{Score: score, Doc: offset + uint64(c.Doc()), Ord: uint32(visited), Seg: uint32(seg)})
@@ -261,75 +258,6 @@ func unwrapSingleKinds(c perSegChild) (perSegChild, []wrapKind) {
 		}
 		return c, kinds
 	}
-}
-
-// collectUnscoredGeneric collects a search without scores from cursors, one
-// segment after the other. What is wanted is the first matches in doc order and,
-// like the regular path does with them, it stops once it has them: the total is
-// then a lower bound, as counting the rest takes walking all of it. A search for
-// no hits at all is a count, and counts. makeCursor builds the cursor over the
-// matches of a segment, nil if there are none.
-func (b *perSegBase) collectUnscoredGeneric(ctx context.Context, coll search.PerSegmentCollector,
-	makeCursor func(seg int) docCursor) error {
-	k := coll.Limit()
-	for seg := 0; seg < b.segments(); seg++ {
-		select {
-		case <-ctx.Done():
-			search.RecordSearchCost(ctx, search.AbortM, 0)
-			return ctx.Err()
-		default:
-		}
-
-		if k > 0 && heapIsFull(coll) {
-			// the segments that follow have matches, or may have, that aren't counted
-			coll.MarkPruned()
-			return nil
-		}
-		c := makeCursor(seg)
-		if c == nil {
-			continue
-		}
-		if k == 0 {
-			if err := drainCursor(ctx, coll, seg, c, false); err != nil {
-				return err
-			}
-			continue
-		}
-
-		h := coll.Heap(seg)
-		offset := c.Offset()
-		var total uint64
-		for c.Doc() != noMoreDocs && h.Len() < k {
-			if total%checkDoneEvery == 0 {
-				select {
-				case <-ctx.Done():
-					search.RecordSearchCost(ctx, search.AbortM, 0)
-					releaseCursor(c)
-					return ctx.Err()
-				default:
-				}
-			}
-			h.Offer(search.PerSegmentHit{Doc: offset + uint64(c.Doc()), Ord: uint32(total), Seg: uint32(seg)})
-			total++
-			c.Advance()
-		}
-		if c.Doc() != noMoreDocs {
-			coll.MarkPruned() // there is more, uncounted
-		}
-		coll.AddTotal(seg, total)
-		err := c.Err()
-		releaseCursor(c)
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// heapIsFull reports whether the collector has all the hits it can use
-func heapIsFull(coll search.PerSegmentCollector) bool {
-	_, full := coll.Threshold()
-	return full
 }
 
 // prunable reports whether the scores of the cursors can be bounded
