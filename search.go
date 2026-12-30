@@ -564,6 +564,62 @@ type SearchResult struct {
 
 	// The following fields are applicable to BM25 preSearch
 	BM25Stats *search.BM25Stats `json:"bm25_stats,omitempty"`
+
+	// PreSearchResults carries what the other preSearch features gathered,
+	// keyed like SearchRequest.PreSearchData. SynonymResult and BM25Stats
+	// predate it and keep their own fields for wire compatibility.
+	PreSearchResults PreSearchResults `json:"pre_search_results,omitempty"`
+
+	// RewrittenQuery is the query as it was (or would be) executed after
+	// every more_like_this node was substituted; returned with
+	// SearchRequest.RewriteOnly, or next to the hits with Explain.
+	RewrittenQuery *RewrittenQuery `json:"rewritten_query,omitempty"`
+}
+
+// PreSearchResults holds the per-feature payloads of a preSearch result,
+// keyed by the feature's PreSearchData key, so that a feature needs no
+// SearchResult field of its own.
+type PreSearchResults map[string]interface{}
+
+// UnmarshalJSON decodes the payload of every known feature; an entry under
+// another key is dropped.
+func (p *PreSearchResults) UnmarshalJSON(data []byte) error {
+	var tmp map[string]json.RawMessage
+	if err := util.UnmarshalJSON(data, &tmp); err != nil {
+		return err
+	}
+	rv := make(PreSearchResults, len(tmp))
+	for key, raw := range tmp {
+		switch key {
+		case search.MLTPreSearchDataKey:
+			var stats map[string]*search.MLTStats
+			if err := util.UnmarshalJSON(raw, &stats); err != nil {
+				return fmt.Errorf("preSearch result %q: %v", key, err)
+			}
+			rv[key] = stats
+		}
+	}
+	*p = rv
+	return nil
+}
+
+// RewrittenQuery carries a query in a SearchResult; it is parsed back with
+// query.ParseQuery when decoded.
+type RewrittenQuery struct {
+	Query query.Query
+}
+
+func (r RewrittenQuery) MarshalJSON() ([]byte, error) {
+	return util.MarshalJSON(r.Query)
+}
+
+func (r *RewrittenQuery) UnmarshalJSON(data []byte) error {
+	q, err := query.ParseQuery(data)
+	if err != nil {
+		return err
+	}
+	r.Query = q
+	return nil
 }
 
 func (sr *SearchResult) Size() int {

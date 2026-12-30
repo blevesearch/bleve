@@ -117,7 +117,18 @@ func ParsePreSearchData(input []byte) (map[string]interface{}, error) {
 				rv = make(map[string]interface{})
 			}
 			rv[search.BM25PreSearchDataKey] = value
-
+		case search.MLTPreSearchDataKey:
+			var value bool
+			if v != nil {
+				err := util.UnmarshalJSON(v, &value)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if rv == nil {
+				rv = make(map[string]interface{})
+			}
+			rv[search.MLTPreSearchDataKey] = value
 		}
 	}
 	return rv, nil
@@ -332,6 +343,15 @@ func ParseQuery(input []byte) (Query, error) {
 		}
 		return CustomScoreQueryParser(input)
 	}
+	_, hasMoreLikeThis := tmp["more_like_this"]
+	if hasMoreLikeThis {
+		var rv MoreLikeThisQuery
+		err := util.UnmarshalJSON(input, &rv)
+		if err != nil {
+			return nil, err
+		}
+		return &rv, nil
+	}
 	_, hasDocIds := tmp["ids"]
 	if hasDocIds {
 		var rv DocIDQuery
@@ -541,6 +561,15 @@ func ExtractFields(q Query, m mapping.IndexMapping, fs search.FieldSet) (search.
 			fs = search.NewFieldSet()
 		}
 		fs.AddField("_id")
+	case *MoreLikeThisQuery:
+		for _, f := range q.ComparedFields() {
+			if f != "" {
+				if fs == nil {
+					fs = search.NewFieldSet()
+				}
+				fs.AddField(f)
+			}
+		}
 	}
 	return fs, err
 }
@@ -825,4 +854,121 @@ func addSynonymsForTerm(ctx context.Context, src, field, term string,
 		rv[field][term] = synonyms
 	}
 	return rv, nil
+}
+
+// HasMoreLikeThisQuery reports whether the query tree holds a more_like_this
+// node.
+func HasMoreLikeThisQuery(q Query) bool {
+	return !visitMoreLikeThis(q, func(*MoreLikeThisQuery) bool {
+		return false
+	})
+}
+
+// ExtractMoreLikeThisQueries returns the more_like_this nodes of a query
+// tree in a fixed depth-first order, so that callers on different sides of
+// a preSearch round can address the same node by its position.
+func ExtractMoreLikeThisQueries(q Query) []*MoreLikeThisQuery {
+	var rv []*MoreLikeThisQuery
+	visitMoreLikeThis(q, func(mlt *MoreLikeThisQuery) bool {
+		rv = append(rv, mlt)
+		return true
+	})
+	return rv
+}
+
+// visitMoreLikeThis calls visit for the more_like_this nodes of a query tree
+// in depth-first order, until visit returns false; it reports whether every
+// node was visited.
+func visitMoreLikeThis(q Query, visit func(*MoreLikeThisQuery) bool) bool {
+	switch q := q.(type) {
+	case *MoreLikeThisQuery:
+		return visit(q)
+	case *BooleanQuery:
+		return visitMoreLikeThis(q.Must, visit) && visitMoreLikeThis(q.Should, visit) &&
+			visitMoreLikeThis(q.MustNot, visit) && visitMoreLikeThis(q.Filter, visit)
+	case *ConjunctionQuery:
+		for _, sub := range q.Conjuncts {
+			if !visitMoreLikeThis(sub, visit) {
+				return false
+			}
+		}
+	case *DisjunctionQuery:
+		for _, sub := range q.Disjuncts {
+			if !visitMoreLikeThis(sub, visit) {
+				return false
+			}
+		}
+	case *CustomFilterQuery:
+		return visitMoreLikeThis(q.Query, visit)
+	case *CustomScoreQuery:
+		return visitMoreLikeThis(q.Query, visit)
+	}
+	return true
+}
+
+// ReplaceMoreLikeThisQueries returns a copy of the query tree in which every
+// more_like_this node is substituted by the query the callback returns for
+// it. Nodes are numbered in the order ExtractMoreLikeThisQueries lists them.
+// The input tree is left untouched.
+func ReplaceMoreLikeThisQueries(q Query,
+	replace func(idx int, mlt *MoreLikeThisQuery) (Query, error)) (Query, error) {
+	idx := 0
+	return replaceMoreLikeThis(q, &idx, replace)
+}
+
+func replaceMoreLikeThis(q Query, idx *int,
+	replace func(idx int, mlt *MoreLikeThisQuery) (Query, error)) (Query, error) {
+	var err error
+	switch q := q.(type) {
+	case *MoreLikeThisQuery:
+		i := *idx
+		*idx++
+		return replace(i, q)
+	case *BooleanQuery:
+		rv := *q
+		if rv.Must, err = replaceMoreLikeThis(q.Must, idx, replace); err != nil {
+			return nil, err
+		}
+		if rv.Should, err = replaceMoreLikeThis(q.Should, idx, replace); err != nil {
+			return nil, err
+		}
+		if rv.MustNot, err = replaceMoreLikeThis(q.MustNot, idx, replace); err != nil {
+			return nil, err
+		}
+		if rv.Filter, err = replaceMoreLikeThis(q.Filter, idx, replace); err != nil {
+			return nil, err
+		}
+		return &rv, nil
+	case *ConjunctionQuery:
+		rv := *q
+		rv.Conjuncts = make([]Query, len(q.Conjuncts))
+		for i, sub := range q.Conjuncts {
+			if rv.Conjuncts[i], err = replaceMoreLikeThis(sub, idx, replace); err != nil {
+				return nil, err
+			}
+		}
+		return &rv, nil
+	case *DisjunctionQuery:
+		rv := *q
+		rv.Disjuncts = make([]Query, len(q.Disjuncts))
+		for i, sub := range q.Disjuncts {
+			if rv.Disjuncts[i], err = replaceMoreLikeThis(sub, idx, replace); err != nil {
+				return nil, err
+			}
+		}
+		return &rv, nil
+	case *CustomFilterQuery:
+		rv := *q
+		if rv.Query, err = replaceMoreLikeThis(q.Query, idx, replace); err != nil {
+			return nil, err
+		}
+		return &rv, nil
+	case *CustomScoreQuery:
+		rv := *q
+		if rv.Query, err = replaceMoreLikeThis(q.Query, idx, replace); err != nil {
+			return nil, err
+		}
+		return &rv, nil
+	}
+	return q, nil
 }

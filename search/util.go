@@ -220,6 +220,10 @@ const (
 	KnnPreSearchDataKey     = "_knn_pre_search_data_key"
 	SynonymPreSearchDataKey = "_synonym_pre_search_data_key"
 	BM25PreSearchDataKey    = "_bm25_pre_search_data_key"
+	// MLTPreSearchDataKey keys the more_like_this term stats in a preSearch
+	// result. In a request it only marks the second phase: the stats went
+	// into the rewritten query
+	MLTPreSearchDataKey = "_mlt_pre_search_data_key"
 )
 
 const GlobalScoring = "_global_scoring"
@@ -289,6 +293,35 @@ var (
 type BM25Stats struct {
 	DocCount         float64        `json:"doc_count"`
 	FieldCardinality map[string]int `json:"field_cardinality"`
+}
+
+// MLTTermStat is one candidate term of a more_like_this query: its frequency
+// in the input (TF), the number of documents containing it (DF) and the
+// document count (DocCount) of the index DF was read from, so that an idf
+// can be computed from figures that belong together.
+type MLTTermStat struct {
+	Field    string `json:"field"`
+	Term     string `json:"term"`
+	TF       uint64 `json:"tf"`
+	DF       uint64 `json:"df"`
+	DocCount uint64 `json:"doc_count"`
+}
+
+// MLTSourceDoc is one source document of a more_like_this query held by an
+// index, with the terms it has in the compared fields.
+type MLTSourceDoc struct {
+	ID    string         `json:"id"`
+	Terms []*MLTTermStat `json:"terms,omitempty"`
+}
+
+// MLTStats is what one index contributes to a more_like_this query during
+// preSearch, and also the merged form an index alias builds from the
+// contributions of its members. With like_ids an index reports every source
+// document it holds (SourceDocs); with like_text it reports the analyzed
+// terms with their df and its document count (Terms).
+type MLTStats struct {
+	SourceDocs []*MLTSourceDoc `json:"source_docs,omitempty"`
+	Terms      []*MLTTermStat  `json:"terms,omitempty"`
 }
 
 // FieldSet represents a set of queried fields.

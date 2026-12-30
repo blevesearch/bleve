@@ -62,10 +62,11 @@ func (s *TermQueryScorer) Size() int {
 	return sizeInBytes
 }
 
-func (s *TermQueryScorer) computeIDF(avgDocLength float64, docTotal, docTerm uint64) float64 {
+// IDF returns the inverse document frequency of a term found in docTerm of
+// docTotal documents, in its bm25 or its tf-idf form.
+func IDF(bm25 bool, docTotal, docTerm uint64) float64 {
 	var rv float64
-	if avgDocLength > 0 {
-		// avgDocLength is set only for bm25 scoring
+	if bm25 {
 		rv = math.Log(1 + (float64(docTotal)-float64(docTerm)+0.5)/
 			(float64(docTerm)+0.5))
 	} else {
@@ -74,6 +75,11 @@ func (s *TermQueryScorer) computeIDF(avgDocLength float64, docTotal, docTerm uin
 	}
 
 	return rv
+}
+
+func (s *TermQueryScorer) computeIDF(avgDocLength float64, docTotal, docTerm uint64) float64 {
+	// avgDocLength is set only for bm25 scoring
+	return IDF(avgDocLength > 0, docTotal, docTerm)
 }
 
 // queryTerm - the specific term being scored by this scorer object

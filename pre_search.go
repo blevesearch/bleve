@@ -155,6 +155,9 @@ func createPreSearchResultProcessor(req *SearchRequest, flags *preSearchFlags) p
 			processors = append(processors, bm25Processtor)
 		}
 	}
+	if flags.mlt {
+		processors = append(processors, newMLTPreSearchResultProcessor())
+	}
 	// Return based on the number of processors, optimizing for the common case of 1 processor
 	// If there are no processors, return nil
 	switch len(processors) {
