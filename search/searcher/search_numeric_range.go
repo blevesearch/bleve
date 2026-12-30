@@ -162,18 +162,19 @@ func (t *termRange) Enumerate(filter filterFunc) [][]byte {
 		} else {
 			rv = append(rv, next)
 		}
-		next = incrementBytes(next)
+		next = incrementPrefixCoded(next)
 	}
 	return rv
 }
 
-func incrementBytes(in []byte) []byte {
+// Numeric terms store seven bits per byte. Carry at 0x7f so enumeration
+// skips byte sequences that NewPrefixCodedInt64 cannot produce.
+func incrementPrefixCoded(in []byte) []byte {
 	rv := make([]byte, len(in))
 	copy(rv, in)
 	for i := len(rv) - 1; i >= 0; i-- {
-		rv[i] = rv[i] + 1
+		rv[i] = (rv[i] + 1) & 0x7f
 		if rv[i] != 0 {
-			// didn't overflow, so stop
 			break
 		}
 	}

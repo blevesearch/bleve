@@ -26,35 +26,38 @@ func TestSplitRange(t *testing.T) {
 	max := numeric.Float64ToInt64(5.0)
 	ranges := splitInt64Range(min, max, 4)
 	enumerated := ranges.Enumerate(nil)
-	if len(enumerated) != 135 {
-		t.Errorf("expected 135 terms, got %d", len(enumerated))
+	// 5 is a single value, [4, 5) spans four buckets at shift 48,
+	// and [1, 4) spans two buckets at shift 52.
+	want := [][]byte{
+		numeric.MustNewPrefixCodedInt64(max, 0),
+		numeric.MustNewPrefixCodedInt64(numeric.Float64ToInt64(4), 48),
+		numeric.MustNewPrefixCodedInt64(numeric.Float64ToInt64(4.25), 48),
+		numeric.MustNewPrefixCodedInt64(numeric.Float64ToInt64(4.5), 48),
+		numeric.MustNewPrefixCodedInt64(numeric.Float64ToInt64(4.75), 48),
+		numeric.MustNewPrefixCodedInt64(min, 52),
+		numeric.MustNewPrefixCodedInt64(numeric.Float64ToInt64(2), 52),
 	}
-
+	if len(enumerated) != len(want) {
+		t.Fatalf("expected %d terms, got %d", len(want), len(enumerated))
+	}
+	if !reflect.DeepEqual(enumerated, want) {
+		t.Errorf("expected %x, got %x", want, enumerated)
+	}
 }
 
-func TestIncrementBytes(t *testing.T) {
-	tests := []struct {
-		in  []byte
-		out []byte
-	}{
-		{
-			in:  []byte{0},
-			out: []byte{1},
-		},
-		{
-			in:  []byte{0, 0},
-			out: []byte{0, 1},
-		},
-		{
-			in:  []byte{0, 255},
-			out: []byte{1, 0},
-		},
-	}
-
-	for _, test := range tests {
-		actual := incrementBytes(test.in)
-		if !reflect.DeepEqual(actual, test.out) {
-			t.Errorf("expected %#v, got %#v", test.out, actual)
+func TestNumericRangeCarry(t *testing.T) {
+	// Crossing zero carries through all nine trailing 7-bit digits.
+	r := newRange(-1, 0, 0)
+	want := [][]byte{numeric.MustNewPrefixCodedInt64(-1, 0), numeric.MustNewPrefixCodedInt64(0, 0)}
+	var seen int
+	got := r.Enumerate(func(term []byte) bool {
+		if seen >= len(want) || !reflect.DeepEqual(term, want[seen]) {
+			t.Fatalf("unexpected term %x at position %d", term, seen)
 		}
+		seen++
+		return true
+	})
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("expected %x, got %x", want, got)
 	}
 }
