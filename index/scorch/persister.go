@@ -531,11 +531,18 @@ func (s *Scorch) persistSnapshotMaybeMerge(snapshot *IndexSnapshot, po *persiste
 		}
 	}
 	atomic.AddUint64(&s.stats.CurMergingUnpersistedBytes, claimed)
-	defer atomic.AddUint64(&s.stats.CurMergingUnpersistedBytes, ^(claimed - 1))
+
+	if claimed > 0 {
+		s.fireEvent(EventKindInMemoryMergeStart, 0)
+	}
 
 	// now merge each batch into a new segment, and persist all of them to disk,
 	// and construct a new snapshot with the merged segments
 	newSnapshot, newSegmentIDs, err := s.mergeAndPersistInMemorySegments(flushSet, po)
+	// Release the claim before the snapshot is persisted: once introduced, the
+	// merged segments are no longer at root, so a claim held any longer would
+	// discount segments that are still waiting for a merge.
+	atomic.AddUint64(&s.stats.CurMergingUnpersistedBytes, ^(claimed - 1))
 	if err != nil {
 		return false, err
 	}

@@ -76,4 +76,10 @@ const (
 	// EventKindPurgerCheck is fired before the purge code is invoked and decides
 	// whether to execute or not. For unit test purposes
 	EventKindPurgerCheck
+
+	// EventKindInMemoryMergeStart is fired when the persister has claimed
+	// in-memory segments for merging, so a consumer gating ingest on
+	// UnmergedMemorySegmentBytes can re-check as the drain starts rather than
+	// wait for the merge introduction.
+	EventKindInMemoryMergeStart
 )
