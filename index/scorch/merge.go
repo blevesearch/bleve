@@ -45,6 +45,16 @@ const mergePlanFuncKey = "mergePlanFunc"
 
 type mergePlanFunc func(*IndexSnapshot) (*mergeplan.MergePlan, error)
 
+// a merge request that fails is retried, but only after a pause, so that
+// an error which persists (a segment that cannot be read, for instance)
+// does not make the merger rewrite the same files over and over. The
+// pause starts at mergeRetryDelayMin and doubles with every consecutive
+// failure, up to mergeRetryDelayMax.
+const (
+	mergeRetryDelayMin = 1 * time.Second
+	mergeRetryDelayMax = 1 * time.Minute
+)
+
 func (s *Scorch) mergerLoop() {
 	defer func() {
 		if r := recover(); r != nil {
@@ -60,6 +70,7 @@ func (s *Scorch) mergerLoop() {
 
 	var lastEpochMergePlanned uint64
 	var ctrlMsg *mergerCtrl
+	retryDelay := mergeRetryDelayMin
 	ctrlMsgDflt := &mergerCtrl{ctx: context.Background(),
 		options: s.mergePlannerOptions,
 		doneCh:  nil}
@@ -119,6 +130,7 @@ OUTER:
 						if ctrlMsg.doneCh != nil {
 							close(ctrlMsg.doneCh)
 							ctrlMsg = nil
+							retryDelay = mergeRetryDelayMin
 							continue OUTER
 						}
 
@@ -137,9 +149,28 @@ OUTER:
 					// the error has been reported, so the request is not retried
 					if hasDone {
 						ctrlMsg = nil
+						continue OUTER
+					}
+
+					// pause before retrying the request, the reference on
+					// the snapshot has been released so that nothing is
+					// held up in the meantime
+					select {
+					case <-s.closeCh:
+						break OUTER
+					case <-ctrlMsg.ctx.Done():
+						// continue the workloop on a user triggered cancel
+						if ctrlMsg.doneCh != nil {
+							close(ctrlMsg.doneCh)
+						}
+						ctrlMsg = nil
+						retryDelay = mergeRetryDelayMin
+					case <-time.After(retryDelay):
+						retryDelay = min(2*retryDelay, mergeRetryDelayMax)
 					}
 					continue OUTER
 				}
+				retryDelay = mergeRetryDelayMin
 
 				if ctrlMsg.doneCh != nil {
 					close(ctrlMsg.doneCh)
