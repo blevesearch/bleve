@@ -52,8 +52,6 @@ type PerSegmentIndexSnapshotTermFieldReader struct {
 	// offset is added to a local doc number to make it a global one
 	offset uint64
 	count  uint64
-	// segmentDocs is how many docs the segment has, deleted ones included
-	segmentDocs uint64
 	// hasDeletions is whether the segment has any deleted doc at all, not
 	// whether the term's postings have
 	hasDeletions bool
@@ -80,10 +78,6 @@ func (r *PerSegmentIndexSnapshotTermFieldReader) SegmentIndex() int { return r.s
 // Offset is what has to be added to a local doc number to get the doc number
 // that is unique across the index.
 func (r *PerSegmentIndexSnapshotTermFieldReader) Offset() uint64 { return r.offset }
-
-// SegmentDocs is how many docs the segment has, those that were deleted
-// included: the doc numbers of the segment are below it.
-func (r *PerSegmentIndexSnapshotTermFieldReader) SegmentDocs() uint64 { return r.segmentDocs }
 
 // Count is the number of documents of this segment having the term. Like the
 // segment-oblivious reader's count it doesn't discount deletions.
@@ -440,7 +434,6 @@ func (is *IndexSnapshot) PerSegmentTermFieldReader(ctx context.Context, term []b
 		r.segmentIndex = i
 		r.offset = is.offsets[i]
 		r.count = r.pl.Count()
-		r.segmentDocs = is.segment[i].segment.Count()
 		r.hasDeletions = is.segment[i].deleted != nil && !is.segment[i].deleted.IsEmpty()
 		r.n, r.pos = 0, 0
 		r.reportedBytes = 0
