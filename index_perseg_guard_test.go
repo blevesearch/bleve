@@ -189,7 +189,8 @@ func TestPerSegmentSearchStaysOutOfUnsupportedRequests(t *testing.T) {
 			req: req,
 		},
 		{
-			name: "custom document match handler",
+			// it makes no handler for a collector that isn't a TopNCollector
+			name: "document match handler of the TopNCollector",
 			ctx: func() context.Context {
 				return context.WithValue(context.Background(), search.MakeDocumentMatchHandlerKey,
 					search.MakeDocumentMatchHandler(collector.MakeTopNDocumentMatchHandler))

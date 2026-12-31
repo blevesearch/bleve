@@ -53,7 +53,9 @@ func init() {
 // no locations or highlights, facets, KNN, search after / before, pre search data,
 // synonyms, nested documents or score fusion. (Explanations are fine: the
 // collector asks for those of the hits it returns once it has them. A search that
-// has no scores has none to explain, and its hits come without.)
+// has no scores has none to explain, and its hits come without.) A search with a
+// document match handler of the application is more limited, see
+// perSegmentStreamEligible.
 //
 // Whether the index reader is able to provide per segment postings isn't
 // decided here: if it can't, the query's per segment searcher is refused
@@ -79,9 +81,8 @@ func perSegmentSearchEligible(ctx context.Context, req *SearchRequest,
 	if nestedMode, ok := ctx.Value(search.NestedSearchKey).(bool); ok && nestedMode {
 		return false
 	}
-	// an application supplied document match handler expects DocumentMatches
 	if ctx.Value(search.MakeDocumentMatchHandlerKey) != nil {
-		return false
+		return perSegmentStreamEligible(req)
 	}
 	return true
 }
@@ -122,34 +123,92 @@ type searchResults interface {
 	Size() int
 }
 
-// perSegmentSearcherFor returns the per segment searcher of the search if the
-// request is one that the per segment path serves and the index can serve it that
-// way; otherwise nil, and the search is run by the regular path. A searcher that
-// is returned is closed by the caller.
-func perSegmentSearcherFor(ctx context.Context, req *SearchRequest, reader index.IndexReader,
-	m mapping.IndexMapping, options search.SearcherOptions) (search.PerSegmentSearcher, error) {
-	pq, ok := req.Query.(query.PerSegmentQuery)
-	if !ok {
+// perSegmentStreamEligible reports whether an eligible request can also have its
+// matches streamed to a document match handler of the application (see
+// collector.PerSegmentStreamCollector). Its hits have a score and an id, and no
+// more: no facets, explanations or paging by search after, and no sort values but
+// the score.
+func perSegmentStreamEligible(req *SearchRequest) bool {
+	return len(req.Facets) == 0 && !req.Explain &&
+		req.SearchAfter == nil && req.SearchBefore == nil &&
+		(len(req.Sort) == 0 || sortsByScoreOnly(req))
+}
+
+func sortsByScoreOnly(req *SearchRequest) bool {
+	return len(req.Sort) == 1 && req.Sort[0].RequiresScoring()
+}
+
+// perSegmentStreamCollectorFor returns the collector that streams the matches to
+// the application's document match handler, or nil if the search has none.
+func perSegmentStreamCollectorFor(ctx context.Context, req *SearchRequest,
+	reader index.IndexReader) (*collector.PerSegmentStreamCollector, error) {
+	cv := ctx.Value(search.MakeDocumentMatchHandlerKey)
+	if cv == nil {
 		return nil, nil
 	}
-	rv, err := pq.PerSegmentSearcher(ctx, reader, m, options)
-	if errors.Is(err, search.ErrPerSegmentUnsupported) {
-		return nil, nil
-	}
+	rv, err := collector.NewPerSegmentStreamCollector(cv.(search.MakeDocumentMatchHandler),
+		reader, sortsByScoreOnly(req))
 	if err != nil {
 		return nil, err
 	}
-	perSegmentSearches.Add(1)
+	// as the regular path does: any size+from matches will do
+	if req.Score == ScoreNone && req.Size > 0 && sortsByScoreOnly(req) {
+		rv.SetEarlyStop(req.Size + req.From)
+	}
 	return rv, nil
 }
 
+// perSegmentStream is the stream collector as a perSegmentCollector.
+type perSegmentStream struct {
+	*collector.PerSegmentStreamCollector
+}
+
+func (s perSegmentStream) Collect(ctx context.Context, searcher search.PerSegmentSearcher,
+	reader index.IndexReader) error {
+	return s.Stream(ctx, searcher, reader)
+}
+
+// perSegmentSearcherFor returns the per segment searcher of the search if the
+// request is one that the per segment path serves and the index can serve it that
+// way; otherwise nil, and the search is run by the regular path. A searcher that
+// is returned is closed by the caller. The collector returned with it is not nil if
+// the matches are to be streamed to a document match handler.
+func perSegmentSearcherFor(ctx context.Context, req *SearchRequest, reader index.IndexReader,
+	m mapping.IndexMapping, options search.SearcherOptions) (
+	search.PerSegmentSearcher, *collector.PerSegmentStreamCollector, error) {
+	pq, ok := req.Query.(query.PerSegmentQuery)
+	if !ok {
+		return nil, nil, nil
+	}
+	rv, err := pq.PerSegmentSearcher(ctx, reader, m, options)
+	if errors.Is(err, search.ErrPerSegmentUnsupported) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	stream, err := perSegmentStreamCollectorFor(ctx, req, reader)
+	if err != nil {
+		cerr := rv.Close()
+		if errors.Is(err, search.ErrPerSegmentUnsupported) {
+			return nil, nil, cerr
+		}
+		return nil, nil, err
+	}
+	perSegmentSearches.Add(1)
+	return rv, stream, nil
+}
+
 // newPerSegmentCollector is the collector of a search that is run by the per
-// segment path.
+// segment path. stream is not nil if the matches go to a document match handler.
 // Hits ordered by descending score only are collected by the collector that
 // prunes, unless facets are asked for (every match counts in them) or a page
 // after some hit (see below); any other order, and those, by the one that sorts.
 // SearchBefore has been turned into a search after of the reverse order by then.
-func newPerSegmentCollector(req *SearchRequest) perSegmentCollector {
+func newPerSegmentCollector(req *SearchRequest, stream *collector.PerSegmentStreamCollector) perSegmentCollector {
+	if stream != nil {
+		return perSegmentStream{stream}
+	}
 	// scores that were asked not to be computed have no explanation to give
 	explain := req.Explain && req.Score != ScoreNone
 	if sortedByScoreDescending(req.Sort) && len(req.Facets) == 0 && req.SearchAfter == nil {

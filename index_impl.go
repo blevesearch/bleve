@@ -879,8 +879,9 @@ func (i *indexImpl) SearchInContext(ctx context.Context, req *SearchRequest) (sr
 	// serves, is searched by a searcher of its own (which is not a Searcher) and its
 	// own collector; any other by the regular searcher and the TopN collector.
 	var psSearcher search.PerSegmentSearcher
+	var psStream *collector.PerSegmentStreamCollector
 	if perSegmentSearchEligible(ctx, req, fts, contextScoreFusionKeyExists || rescorer != nil) {
-		psSearcher, err = perSegmentSearcherFor(ctx, req, indexReader, i.m, searcherOptions)
+		psSearcher, psStream, err = perSegmentSearcherFor(ctx, req, indexReader, i.m, searcherOptions)
 		if err != nil {
 			return nil, err
 		}
@@ -914,7 +915,7 @@ func (i *indexImpl) SearchInContext(ctx context.Context, req *SearchRequest) (sr
 	var psColl perSegmentCollector
 	var resultColl searchResults
 	if psSearcher != nil {
-		psColl = newPerSegmentCollector(req)
+		psColl = newPerSegmentCollector(req, psStream)
 		resultColl = psColl
 	} else {
 		topNCollectorsBuilt.Add(1)
