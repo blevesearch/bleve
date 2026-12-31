@@ -39,16 +39,11 @@ func init() {
 // handles every clause and visits every match: an AND of terms none of which has
 // far more postings than the rest reads through a bufferedIntersectionCursor, a
 // window of docs at a time; anything else through an intersectionCursor, leapfrogging.
-// When its clauses are all terms, and there are at least two, it is also a
-// search.OptimizedPerSegmentSearcher:
-//
-//   - with scores, CollectOptimized works in windows of the blocks of the terms,
-//     skipping a window whose best possible score can't make the heap, and
-//     doing the narrow ones that are worth it on bitmaps. See windowSegment.
-//   - without scores, it takes the first matches in doc order by leapfrogging
-//     cursors that decode doc numbers only, and stops there, the total being
-//     a lower bound -- or, for a search for no hits (a count), it goes on to
-//     count them all.
+// When its clauses are all terms, there are at least two, and scores are wanted, it is
+// also a search.OptimizedPerSegmentSearcher:
+// CollectOptimized works in windows of the blocks of the terms, skipping a window
+// whose best possible score can't make the heap, and doing the narrow ones that are
+// worth it on bitmaps. See windowSegment.
 type PerSegmentConjunctionSearcher struct {
 	perSegBase
 
@@ -193,9 +188,7 @@ func (s *PerSegmentConjunctionSearcher) intersectsByWindows(seg int) bool {
 
 // CanCollectOptimized implements search.OptimizedPerSegmentSearcher.
 func (s *PerSegmentConjunctionSearcher) CanCollectOptimized() bool {
-	// what the algorithms work on, or a search that doesn't want scores, for
-	// which it's enough to stop at the first matches
-	return s.pruningApplies() || !s.scored
+	return s.scored && s.pruningApplies()
 }
 
 // pruningApplies reports whether the clauses are what the algorithms for
@@ -207,15 +200,6 @@ func (s *PerSegmentConjunctionSearcher) pruningApplies() bool {
 // CollectOptimized implements search.OptimizedPerSegmentSearcher.
 func (s *PerSegmentConjunctionSearcher) CollectOptimized(ctx context.Context,
 	sink search.PerSegmentSink) error {
-	if !s.pruningApplies() {
-		// not an AND of terms, and so a search without scores
-		return s.collectUnscoredGeneric(ctx, sink, func(seg int) docCursor {
-			if c, ok := s.segCursor(seg, false); ok {
-				return c
-			}
-			return nil
-		})
-	}
 	for seg := 0; seg < s.segments(); seg++ {
 		select {
 		case <-ctx.Done():
@@ -225,40 +209,28 @@ func (s *PerSegmentConjunctionSearcher) CollectOptimized(ctx context.Context,
 		}
 
 		// all of the clauses have to have postings in the segment
-		curs := buildTermCursors(s.terms, seg, s.scored, true)
+		curs := buildTermCursors(s.terms, seg, true, true)
 		if curs == nil {
 			continue
 		}
 
 		var err error
-		if !s.scored && sink.Limit() > 0 {
-			if heapIsFull(sink) {
-				// the segment may have matches that were not asked for: see
-				// intersectUnscored
-				sink.MarkPruned()
-				return nil
-			}
-			err = s.intersectUnscored(ctx, sink, seg, curs)
-		} else if !s.scored {
-			// a count
-			err = s.countSegment(ctx, sink, seg, curs)
-		} else if s.scored && sink.Limit() > 0 && prunable(curs) {
+		if prunable(curs) {
 			if candidateDriven(curs) {
 				err = s.candidateSegment(ctx, sink, seg, curs)
 			} else {
 				err = s.windowSegment(ctx, sink, seg, curs)
 			}
 		} else {
-			// no scores, or the total and max score have to be exact, or the
-			// scores can't be bounded: every match is visited, and counted
+			// the scores can't be bounded: every match is visited, and counted
 			if useBufferedIntersection(curs) {
-				err = drainCursor(ctx, sink, seg, newBufferedIntersectionCursor(curs, s.scored), s.scored)
+				err = drainCursor(ctx, sink, seg, newBufferedIntersectionCursor(curs, true))
 			} else {
 				cursors := make([]docCursor, len(curs))
 				for i, c := range curs {
 					cursors[i] = c
 				}
-				err = drainCursor(ctx, sink, seg, newIntersectionCursor(cursors), s.scored)
+				err = drainCursor(ctx, sink, seg, newIntersectionCursor(cursors))
 			}
 		}
 		// the segment is done with: its cursors give back what they hold
@@ -268,161 +240,6 @@ func (s *PerSegmentConjunctionSearcher) CollectOptimized(ctx context.Context,
 		}
 	}
 	return nil
-}
-
-// The window of docs, in bitmask words, in which a dense intersection is
-// counted; and how much of the segment the leader has to cover for the
-// intersection to be dense: more than one doc in denseCountInverse. These are
-// tantivy's (query/intersection.rs).
-const (
-	intersectionWindowWords = 16
-	intersectionWindowDocs  = intersectionWindowWords * 64
-	denseCountInverse       = 32
-)
-
-// countSegment counts the matches of an AND of terms in one segment, as tantivy
-// counts an intersection (Intersection::count_including_deleted).
-//
-// If the term that leads, the one with the fewest postings, covers less than one
-// doc in 32 of the segment, the intersection is sparse: walking it, leapfrogging
-// the cursors, counts it as it goes, and the cursors skip over the gaps.
-// Otherwise, most windows have matches in them, and the work is in the postings:
-// then a window of docs is gathered in a bitmask per term, the masks are ANDed,
-// and the bits counted. No seek per doc, and no call per doc through an
-// interface either.
-func (s *PerSegmentConjunctionSearcher) countSegment(ctx context.Context, sink search.PerSegmentSink,
-	seg int, curs []*termCursor) error {
-	order := append([]*termCursor(nil), curs...)
-	for i := 1; i < len(order); i++ {
-		for j := i; j > 0 && order[j].cost < order[j-1].cost; j-- {
-			order[j], order[j-1] = order[j-1], order[j]
-		}
-	}
-
-	if order[0].cost*denseCountInverse < order[0].reader.SegmentDocs() {
-		return s.countSparse(ctx, sink, seg, curs)
-	}
-	return s.countDense(ctx, sink, seg, order)
-}
-
-func (s *PerSegmentConjunctionSearcher) countSparse(ctx context.Context, sink search.PerSegmentSink,
-	seg int, curs []*termCursor) error {
-	cursors := make([]docCursor, len(curs))
-	for i, c := range curs {
-		cursors[i] = c
-	}
-	return drainCursor(ctx, sink, seg, newIntersectionCursor(cursors), false)
-}
-
-// countDense counts window by window. order is by cost, the leader first.
-func (s *PerSegmentConjunctionSearcher) countDense(ctx context.Context, sink search.PerSegmentSink,
-	seg int, order []*termCursor) error {
-	leader, right, others := order[0], order[1], order[2:]
-	var total uint64
-	var windows uint64
-
-	nextBase := leader.Doc()
-	for nextBase != noMoreDocs {
-		windows++
-		if windows%checkDoneEvery == 0 {
-			select {
-			case <-ctx.Done():
-				search.RecordSearchCost(ctx, search.AbortM, 0)
-				return ctx.Err()
-			default:
-			}
-		}
-
-		// The window starts at the next doc that any cursor has left of the
-		// last one. A cursor that was left behind (an empty mask ends a window
-		// early) is brought up by its Seek.
-		base := nextBase
-		end := base + intersectionWindowDocs
-		if end < base {
-			end = noMoreDocs
-		}
-
-		var mask, other [intersectionWindowWords]uint64
-		leader.Seek(base)
-		leader.fillBits(base, end, mask[:])
-		nextBase = max(nextBase, leader.Doc())
-
-		right.Seek(base)
-		right.fillBits(base, end, other[:])
-		nextBase = max(nextBase, right.Doc())
-		if andWindows(&mask, &other) {
-			continue
-		}
-
-		for _, c := range others {
-			other = [intersectionWindowWords]uint64{}
-			c.Seek(base)
-			c.fillBits(base, end, other[:])
-			nextBase = max(nextBase, c.Doc())
-			if andWindows(&mask, &other) {
-				break
-			}
-		}
-
-		for _, w := range mask {
-			total += uint64(bits.OnesCount64(w))
-		}
-	}
-
-	sink.AddTotal(seg, total)
-	for _, c := range order {
-		if err := c.Err(); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// andWindows ANDs b into a, and reports whether nothing is left of a.
-func andWindows(a, b *[intersectionWindowWords]uint64) (empty bool) {
-	var any uint64
-	for i := range a {
-		a[i] &= b[i]
-		any |= a[i]
-	}
-	return any == 0
-}
-
-// intersectUnscored takes the first matches of an AND of terms in one segment in
-// doc order, without scoring, and stops there: the matches that follow the last
-// hit aren't counted, as counting them takes the whole intersection. The total
-// is then a lower bound, which the sink is told. (A search for no hits at all
-// is a count, and takes the generic path, which counts.)
-func (s *PerSegmentConjunctionSearcher) intersectUnscored(ctx context.Context, sink search.PerSegmentSink,
-	seg int, curs []*termCursor) error {
-	cursors := make([]docCursor, len(curs))
-	for i, c := range curs {
-		cursors[i] = c
-	}
-	c := newIntersectionCursor(cursors)
-	h := sink.Heap(seg)
-	k := sink.Limit()
-	offset := c.Offset()
-
-	var total uint64
-	for c.Doc() != noMoreDocs && h.Len() < k {
-		if total%checkDoneEvery == 0 {
-			select {
-			case <-ctx.Done():
-				search.RecordSearchCost(ctx, search.AbortM, 0)
-				return ctx.Err()
-			default:
-			}
-		}
-		h.Offer(search.PerSegmentHit{Doc: offset + uint64(c.Doc()), Ord: uint32(total), Seg: uint32(seg)})
-		total++
-		c.Advance()
-	}
-	if c.Doc() != noMoreDocs {
-		sink.MarkPruned() // there is more, uncounted
-	}
-	sink.AddTotal(seg, total)
-	return c.Err()
 }
 
 // conjunctionWindow looks at the blocks that hold the first postings >= doc of

@@ -15,7 +15,6 @@
 package searcher
 
 import (
-	"context"
 	"fmt"
 	"math"
 	"reflect"
@@ -56,7 +55,6 @@ type PerSegmentBooleanSearcher struct {
 }
 
 var _ search.PerSegmentSearcher = (*PerSegmentBooleanSearcher)(nil)
-var _ search.OptimizedPerSegmentSearcher = (*PerSegmentBooleanSearcher)(nil)
 var _ perSegChild = (*PerSegmentBooleanSearcher)(nil)
 
 // NewPerSegmentBooleanSearcher builds the boolean combination of the searchers,
@@ -191,21 +189,6 @@ func (s *PerSegmentBooleanSearcher) segCursorSeeked(seg int, scored bool, seeks 
 	}
 	optional := s.should == nil || !s.shouldRequired
 	return newBooleanCursor(must, should, mustNot, optional), true
-}
-
-// CanCollectOptimized implements search.OptimizedPerSegmentSearcher. With scores
-// every match is visited, like tantivy does; without, it's enough to stop at the
-// first matches.
-func (s *PerSegmentBooleanSearcher) CanCollectOptimized() bool { return !s.scored }
-
-// CollectOptimized implements search.OptimizedPerSegmentSearcher.
-func (s *PerSegmentBooleanSearcher) CollectOptimized(ctx context.Context, sink search.PerSegmentSink) error {
-	return s.collectUnscoredGeneric(ctx, sink, func(seg int) docCursor {
-		if c, ok := s.segCursor(seg, false); ok {
-			return c
-		}
-		return nil
-	})
 }
 
 // NextMatch implements search.PerSegmentSearcher.

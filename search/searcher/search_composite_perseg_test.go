@@ -696,11 +696,9 @@ func (s *totalsSink) MarkPruned()                     {}
 func (s *totalsSink) total(seg int) uint64            { return s.totals[seg] }
 func (s *totalsSink) reset()                          { s.totals = map[int]uint64{} }
 
-// The two ways a conjunction is counted, tantivy's dense windows of bitmasks and
-// its sparse walk, each forced on its own, against the intersection of the
-// terms' postings done in plain code: they have to agree, whatever the density
-// of the terms and however the windows fall.
-func TestPerSegmentConjunctionCountStrategies(t *testing.T) {
+// The count of a conjunction, against the intersection of the terms' postings
+// done in plain code: they have to agree, whatever the density of the terms.
+func TestPerSegmentConjunctionCount(t *testing.T) {
 	sets := [][]string{
 		{"alpha", "bravo"}, {"alpha", "bravo", "charlie"}, {"bravo", "charlie"}, {"charlie", "delta"},
 		{"alpha", "delta"}, {"bravo", "delta", "echo"}, {"alpha", "echo"}, {"alpha", "bravo", "charlie", "delta"},
@@ -739,38 +737,15 @@ func TestPerSegmentConjunctionCountStrategies(t *testing.T) {
 				}
 			}
 
-			for name, count := range map[string]func(*PerSegmentConjunctionSearcher, context.Context, search.PerSegmentSink, int, []*termCursor) error{
-				"sparse": (*PerSegmentConjunctionSearcher).countSparse,
-				"dense": func(s *PerSegmentConjunctionSearcher, ctx context.Context, sink search.PerSegmentSink, seg int, curs []*termCursor) error {
-					order := append([]*termCursor(nil), curs...)
-					sort.Slice(order, func(i, j int) bool { return order[i].cost < order[j].cost })
-					return s.countDense(ctx, sink, seg, order)
-				},
-				"chosen": (*PerSegmentConjunctionSearcher).countSegment,
-			} {
-				cs, cts := conjunctionBuilder()(fx, terms, false, index.DefaultScoringModel)
-				conj := cs.(*PerSegmentConjunctionSearcher)
-				sink := newTotalsSink()
-				for seg := 0; seg < len(cts[0].Readers()); seg++ {
-					var curs []*termCursor
-					for idx, ct := range cts {
-						if ct.Readers()[seg] == nil {
-							curs = nil
-							break
-						}
-						curs = append(curs, newTermCursor(idx, ct.Readers()[seg], ct.Scorer(), false))
-					}
-					if curs == nil {
-						continue
-					}
-					if err := count(conj, context.Background(), sink, seg, curs); err != nil {
-						t.Fatal(err)
-					}
-					if sink.total(seg) != want[seg] {
-						t.Fatalf("deleted=%d %v seg %d: %s counts %d, want %d", deleteEvery, terms, seg, name, sink.total(seg), want[seg])
-					}
+			cs, _ := conjunctionBuilder()(fx, terms, false, index.DefaultScoringModel)
+			sink := newTotalsSink()
+			if err := search.DrainPerSegmentSearcher(context.Background(), cs, sink, 0, checkDoneEvery); err != nil {
+				t.Fatal(err)
+			}
+			for seg := 0; seg < len(ots[0].Readers()); seg++ {
+				if sink.total(seg) != want[seg] {
+					t.Fatalf("deleted=%d %v seg %d: counts %d, want %d", deleteEvery, terms, seg, sink.total(seg), want[seg])
 				}
-				sink.reset()
 			}
 		}
 	}

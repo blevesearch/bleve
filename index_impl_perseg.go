@@ -154,6 +154,10 @@ func newPerSegmentCollector(req *SearchRequest) perSegmentCollector {
 	explain := req.Explain && req.Score != ScoreNone
 	if sortedByScoreDescending(req.Sort) && len(req.Facets) == 0 && req.SearchAfter == nil {
 		rv := collector.NewPerSegmentTopNCollector(req.Size, req.From)
+		if req.Score == ScoreNone {
+			// any size+from matches will do, as they do for the regular path
+			rv.SetEarlyStop(req.Size + req.From)
+		}
 		rv.SetExplain(explain)
 		return rv
 	}

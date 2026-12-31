@@ -104,7 +104,9 @@ type OptimizedPerSegmentSearcher interface {
 	PerSegmentSearcher
 
 	// CanCollectOptimized reports whether the searcher can do the collection
-	// itself. If it can't, the collector falls back to NextMatch.
+	// itself. If it can't, the collector falls back to NextMatch. It isn't asked
+	// to if no hits are wanted (a Limit() of 0): that is a count, and NextMatch
+	// is what counts.
 	CanCollectOptimized() bool
 
 	// CollectOptimized collects every match of the searcher into the sink:
@@ -148,9 +150,10 @@ type PerSegmentSink interface {
 
 // DrainPerSegmentSearcher is the generic collection: ask the searcher for its
 // next match until there are none, offering each to the heap of its segment.
-// Every match is visited and counted.
+// Every match is visited and counted, or the first stopAfter if that is not 0: the
+// total is then a lower bound.
 func DrainPerSegmentSearcher(ctx context.Context, searcher PerSegmentSearcher,
-	sink PerSegmentSink, checkDoneEvery uint64) error {
+	sink PerSegmentSink, stopAfter int, checkDoneEvery uint64) error {
 	var (
 		seg      = -1 // the segment being read, whose matches are counted
 		h        *PerSegmentHeap
@@ -201,11 +204,15 @@ func DrainPerSegmentSearcher(ctx context.Context, searcher PerSegmentSearcher,
 
 		// Matches come in ascending doc order, so one that ties the worst hit
 		// kept ranks below it: only a better score gets in.
-		if full && m.Score <= thr {
-			continue
+		if !full || m.Score > thr {
+			h.Offer(PerSegmentHit{Score: m.Score, Doc: m.Doc, Ord: ord, Seg: uint32(seg)})
+			thr, full = h.Threshold()
 		}
-		h.Offer(PerSegmentHit{Score: m.Score, Doc: m.Doc, Ord: ord, Seg: uint32(seg)})
-		thr, full = h.Threshold()
+		if stopAfter > 0 && seen >= uint64(stopAfter) {
+			sink.MarkPruned()
+			flush()
+			return nil
+		}
 	}
 }
 

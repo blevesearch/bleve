@@ -289,43 +289,6 @@ func (t *termCursor) BlockMaxScore() float32 {
 	return t.shallowMax
 }
 
-// unionWindowDocs is how many docs a window of a union covers, the bits of
-// unionWindowWords words.
-const (
-	unionWindowWords = 64
-	unionWindowDocs  = unionWindowWords * 64
-)
-
-// fillBits sets, in words, the bit of every doc of the cursor that is in
-// [start, end), the bit of doc d being d-start, and moves the cursor on to its
-// first doc >= end. The cursor has to be on a doc >= start, and words has to
-// have a bit for each doc of the window.
-func (t *termCursor) fillBits(start, end uint32, words []uint64) {
-	for t.doc != noMoreDocs && t.doc < end {
-		i := t.pos
-		for ; i < t.n; i++ {
-			d := t.blk.Docs[i]
-			if d >= end {
-				break
-			}
-			rel := d - start
-			words[rel>>6] |= 1 << (rel & 63)
-		}
-		if i < t.n {
-			t.pos = i
-			t.doc = t.blk.Docs[i]
-			return
-		}
-		// the block is used up
-		last := t.blk.Docs[t.n-1]
-		if last == noMoreDocs-1 {
-			t.finish()
-			return
-		}
-		t.seekBlock(last + 1)
-	}
-}
-
 // blockBoundsSource tells the bounds of the blocks of a term's postings: what a
 // reader that has block-max data does.
 type blockBoundsSource interface {

@@ -153,8 +153,10 @@ func TestPerSegmentSearchersAreTheirOwnKind(t *testing.T) {
 		}); isSearcher {
 			t.Fatalf("%s: %T can be iterated one DocumentMatch at a time", name, ps)
 		}
-		if _, ok := ps.(search.OptimizedPerSegmentSearcher); !ok && name != "match" {
-			t.Fatalf("%s: %T has no optimized path", name, ps)
+		// a boolean has only NextMatch
+		isBoolean := name == "boolean" || name == "query string"
+		if _, ok := ps.(search.OptimizedPerSegmentSearcher); ok == isBoolean && name != "match" {
+			t.Fatalf("%s: %T has an optimized path: %v", name, ps, ok)
 		}
 		if err := ps.Close(); err != nil {
 			t.Fatalf("%s: %v", name, err)

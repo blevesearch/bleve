@@ -30,8 +30,8 @@ func unscoredRequest(field, term string, size, from int) *SearchRequest {
 	return r
 }
 
-// A search that wants no scores: the first size hits in doc order, the exact
-// number of matches.
+// A search that wants no scores: the first hits in doc order, and no more than
+// those are counted, as by the regular path. A search for no hits counts them all.
 func TestPerSegmentUnscoredSearch(t *testing.T) {
 	idx, cleanup := perSegmentTestIndex(t, index.DefaultScoringModel, nil)
 	defer cleanup()
@@ -69,11 +69,11 @@ func TestPerSegmentUnscoredSearch(t *testing.T) {
 				t.Fatalf("%s: the per segment path was not taken", what)
 			}
 
-			if got.Total != truth.Total {
-				t.Fatalf("%s: total %d, want the exact %d", what, got.Total, truth.Total)
+			if got.Total != old.Total || got.TotalRelation != old.TotalRelation {
+				t.Fatalf("%s: total %d (%v), want %d (%v)", what, got.Total, got.TotalRelation, old.Total, old.TotalRelation)
 			}
-			if got.TotalRelation != TotalRelationEq {
-				t.Fatalf("%s: total relation %v, want exact", what, got.TotalRelation)
+			if sz.size == 0 && (got.Total != truth.Total || got.TotalRelation != TotalRelationEq) {
+				t.Fatalf("%s: total %d (%v), want the exact %d", what, got.Total, got.TotalRelation, truth.Total)
 			}
 			if len(got.Hits) != len(old.Hits) {
 				t.Fatalf("%s: %d hits, want %d", what, len(got.Hits), len(old.Hits))
@@ -131,79 +131,74 @@ type genericOnly struct {
 // very same answer: the scores come from the same kernel, so even those are
 // bit for bit identical.
 func TestPerSegmentOptimizedPathMatchesGenericLoop(t *testing.T) {
-	for _, scored := range []bool{true, false} {
-		for _, model := range []string{index.DefaultScoringModel, index.BM25Scoring} {
-			idx, cleanup := perSegmentTestIndex(t, model, nil)
+	for _, model := range []string{index.DefaultScoringModel, index.BM25Scoring} {
+		idx, cleanup := perSegmentTestIndex(t, model, nil)
 
-			adv, err := idx.Advanced()
-			if err != nil {
-				t.Fatal(err)
-			}
-			reader, err := adv.Reader()
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			ctx := context.Background()
-			opts := search.SearcherOptions{}
-			if !scored {
-				opts.Score = ScoreNone
-			}
-			newSearcher := func(term string) search.PerSegmentSearcher {
-				ps, err := termQueryOn("body", term).PerSegmentSearcher(ctx, reader, NewIndexMapping(), opts)
-				if err != nil {
-					t.Fatal(err)
-				}
-				return ps
-			}
-
-			for _, term := range []string{"common", "even", "five", "dup", "rare", "missing"} {
-				for _, sz := range []struct{ size, from int }{{10, 0}, {25, 30}, {0, 0}, {5000, 0}, {1, 1500}} {
-					what := fmt.Sprintf("scored=%v %s term=%s %+v", scored, model, term, sz)
-
-					fast := newSearcher(term)
-					if opt, ok := fast.(search.OptimizedPerSegmentSearcher); !ok || !opt.CanCollectOptimized() {
-						t.Fatalf("%s: the term searcher has no optimized path", what)
-					}
-					cf := collector.NewPerSegmentTopNCollector(sz.size, sz.from)
-					if err := cf.Collect(ctx, fast, reader); err != nil {
-						t.Fatalf("%s: %v", what, err)
-					}
-					_ = fast.Close()
-
-					slow := genericOnly{newSearcher(term)}
-					if _, ok := search.PerSegmentSearcher(slow).(search.OptimizedPerSegmentSearcher); ok {
-						t.Fatalf("%s: wrapper exposes the optimized path", what)
-					}
-					cg := collector.NewPerSegmentTopNCollector(sz.size, sz.from)
-					if err := cg.Collect(ctx, slow, reader); err != nil {
-						t.Fatalf("%s: %v", what, err)
-					}
-					_ = slow.Close()
-
-					totalOK := cf.Total() == cg.Total()
-					if cf.EarlyStopped() {
-						// blocks were skipped: the total is a lower bound
-						totalOK = cf.Total() <= cg.Total() && cf.Total() >= uint64(len(cf.Results()))
-					}
-					if !totalOK || cf.MaxScore() != cg.MaxScore() {
-						t.Fatalf("%s: total/max %d/%v vs generic %d/%v", what,
-							cf.Total(), cf.MaxScore(), cg.Total(), cg.MaxScore())
-					}
-					rf, rg := cf.Results(), cg.Results()
-					if len(rf) != len(rg) {
-						t.Fatalf("%s: %d hits vs generic %d", what, len(rf), len(rg))
-					}
-					for i := range rf {
-						if rf[i].ID != rg[i].ID || rf[i].Score != rg[i].Score || (!cf.EarlyStopped() && rf[i].HitNumber != rg[i].HitNumber) {
-							t.Fatalf("%s: hit %d is %s/%v/%d vs generic %s/%v/%d", what, i,
-								rf[i].ID, rf[i].Score, rf[i].HitNumber, rg[i].ID, rg[i].Score, rg[i].HitNumber)
-						}
-					}
-				}
-			}
-			_ = reader.Close()
-			cleanup()
+		adv, err := idx.Advanced()
+		if err != nil {
+			t.Fatal(err)
 		}
+		reader, err := adv.Reader()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx := context.Background()
+		opts := search.SearcherOptions{}
+		newSearcher := func(term string) search.PerSegmentSearcher {
+			ps, err := termQueryOn("body", term).PerSegmentSearcher(ctx, reader, NewIndexMapping(), opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return ps
+		}
+
+		for _, term := range []string{"common", "even", "five", "dup", "rare", "missing"} {
+			for _, sz := range []struct{ size, from int }{{10, 0}, {25, 30}, {0, 0}, {5000, 0}, {1, 1500}} {
+				what := fmt.Sprintf("%s term=%s %+v", model, term, sz)
+
+				fast := newSearcher(term)
+				if opt, ok := fast.(search.OptimizedPerSegmentSearcher); !ok || !opt.CanCollectOptimized() {
+					t.Fatalf("%s: the term searcher has no optimized path", what)
+				}
+				cf := collector.NewPerSegmentTopNCollector(sz.size, sz.from)
+				if err := cf.Collect(ctx, fast, reader); err != nil {
+					t.Fatalf("%s: %v", what, err)
+				}
+				_ = fast.Close()
+
+				slow := genericOnly{newSearcher(term)}
+				if _, ok := search.PerSegmentSearcher(slow).(search.OptimizedPerSegmentSearcher); ok {
+					t.Fatalf("%s: wrapper exposes the optimized path", what)
+				}
+				cg := collector.NewPerSegmentTopNCollector(sz.size, sz.from)
+				if err := cg.Collect(ctx, slow, reader); err != nil {
+					t.Fatalf("%s: %v", what, err)
+				}
+				_ = slow.Close()
+
+				totalOK := cf.Total() == cg.Total()
+				if cf.EarlyStopped() {
+					// blocks were skipped: the total is a lower bound
+					totalOK = cf.Total() <= cg.Total() && cf.Total() >= uint64(len(cf.Results()))
+				}
+				if !totalOK || cf.MaxScore() != cg.MaxScore() {
+					t.Fatalf("%s: total/max %d/%v vs generic %d/%v", what,
+						cf.Total(), cf.MaxScore(), cg.Total(), cg.MaxScore())
+				}
+				rf, rg := cf.Results(), cg.Results()
+				if len(rf) != len(rg) {
+					t.Fatalf("%s: %d hits vs generic %d", what, len(rf), len(rg))
+				}
+				for i := range rf {
+					if rf[i].ID != rg[i].ID || rf[i].Score != rg[i].Score || (!cf.EarlyStopped() && rf[i].HitNumber != rg[i].HitNumber) {
+						t.Fatalf("%s: hit %d is %s/%v/%d vs generic %s/%v/%d", what, i,
+							rf[i].ID, rf[i].Score, rf[i].HitNumber, rg[i].ID, rg[i].Score, rg[i].HitNumber)
+					}
+				}
+			}
+		}
+		_ = reader.Close()
+		cleanup()
 	}
 }

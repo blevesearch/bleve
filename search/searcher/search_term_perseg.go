@@ -42,16 +42,12 @@ func init() {
 //
 // It is a search.PerSegmentSearcher, which is the generic way in which a
 // collector can drain it, a match at a time with NextMatch. As it knows that it
-// is a lone term, it is also a search.OptimizedPerSegmentSearcher, whose
-// CollectOptimized does the collection itself:
-//
-//   - when scored: the best k of every segment, scoring a block per SIMD
-//     kernel call and, once the heap is full, passing over the blocks that the
-//     skip data says can't beat its worst hit without decoding them. The total is
-//     exact for a segment without deletions; with deletions, a segment that
-//     skipped a block counts what it visited and the search is marked as pruned;
-//   - when not scored: the first k matches in doc order, and the exact total,
-//     which costs nothing for a segment without deletions.
+// is a lone term, it is also, when scored, a search.OptimizedPerSegmentSearcher,
+// whose CollectOptimized does the collection itself: the best k of every segment,
+// scoring a block per SIMD kernel call and, once the heap is full, passing over the
+// blocks that the skip data says can't beat its worst hit without decoding them.
+// The total is exact for a segment without deletions; with deletions, a segment
+// that skipped a block counts what it visited and the search is marked as pruned.
 type PerSegmentTermSearcher struct {
 	readers []*scorch.PerSegmentIndexSnapshotTermFieldReader
 	scorer  *scorer.PerSegmentTermScorer
@@ -223,24 +219,15 @@ func (s *PerSegmentTermSearcher) NextMatch() (search.PerSegmentMatch, bool, erro
 }
 
 // CanCollectOptimized implements search.OptimizedPerSegmentSearcher. A lone
-// term always can: both with scores and without.
-func (s *PerSegmentTermSearcher) CanCollectOptimized() bool { return true }
-
-// CollectOptimized implements search.OptimizedPerSegmentSearcher.
-func (s *PerSegmentTermSearcher) CollectOptimized(ctx context.Context,
-	sink search.PerSegmentSink) error {
-	if s.scored {
-		return s.collectScored(ctx, sink)
-	}
-	return s.collectUnscored(ctx, sink)
-}
+// term can whenever there are scores to prune by.
+func (s *PerSegmentTermSearcher) CanCollectOptimized() bool { return s.scored }
 
 // checkDoneEvery is how many matches are collected between looks at the
 // context.
 const checkDoneEvery = 1024
 
-// collectScored scores the matches of every segment a block at a time, keeping
-// the best k of them.
+// CollectOptimized implements search.OptimizedPerSegmentSearcher. It scores the
+// matches of every segment a block at a time, keeping the best k of them.
 //
 // Once the heap is full a block is only worth reading if it can beat the worst
 // hit in it, and the skip data tells what a block can score at most without
@@ -252,13 +239,12 @@ const checkDoneEvery = 1024
 // is then the number of its matches. With deletions it can't be known without
 // walking the postings, so a segment that skipped a block counts only what it
 // visited, and the collection is marked as pruned: the total is a lower bound.
-func (s *PerSegmentTermSearcher) collectScored(ctx context.Context,
+func (s *PerSegmentTermSearcher) CollectOptimized(ctx context.Context,
 	sink search.PerSegmentSink) error {
 	var scores [segment.PostingsBlockLen]float32
 	var sinceCheck int
-	// a scorer whose idf is negative has no bounds; nor does a collection that
-	// wants no hits
-	prune := s.scorer.Prunable() && sink.Limit() > 0
+	// a scorer whose idf is negative has no bounds
+	prune := s.scorer.Prunable()
 	for seg, r := range s.readers {
 		if r == nil {
 			continue
@@ -377,57 +363,6 @@ func (s *PerSegmentTermSearcher) collectScored(ctx context.Context,
 			sink.AddTotal(seg, total)
 			if skipped {
 				sink.MarkPruned()
-			}
-		}
-	}
-	return nil
-}
-
-// collectUnscored takes the first k matches in doc order, segment after
-// segment, and counts all of them. Without scores, which matches are kept
-// comes down to doc order alone, and the count of a segment doesn't need its
-// postings to be walked, unless there are deletions among them.
-func (s *PerSegmentTermSearcher) collectUnscored(ctx context.Context,
-	sink search.PerSegmentSink) error {
-	k := sink.Limit()
-	var taken int
-	for seg, r := range s.readers {
-		if r == nil {
-			continue
-		}
-		select {
-		case <-ctx.Done():
-			search.RecordSearchCost(ctx, search.AbortM, 0)
-			return ctx.Err()
-		default:
-		}
-
-		live, err := r.LiveCount()
-		if err != nil {
-			return err
-		}
-		sink.AddTotal(seg, live)
-
-		// once there are k, whatever follows is only counted
-		h := sink.Heap(seg)
-		offset := r.Offset()
-		var ord uint32
-		for taken < k && live > 0 {
-			blk, n, err := r.NextBlock()
-			if err != nil {
-				return err
-			}
-			if n == 0 {
-				break
-			}
-			for i := 0; i < n && taken < k; i++ {
-				h.Offer(search.PerSegmentHit{
-					Doc: offset + uint64(blk.Docs[i]),
-					Ord: ord,
-					Seg: uint32(seg),
-				})
-				ord++
-				taken++
 			}
 		}
 	}

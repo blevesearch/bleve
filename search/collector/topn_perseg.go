@@ -59,8 +59,9 @@ func init() {
 // search on the same searcher -- same order, ties going to the lower doc
 // number, same total unless it pruned -- with scores within float32 precision.
 // A search without scores comes out as the first N matches in doc order (all
-// scores are 0, and ties go to the lower doc number), with the exact total. Hits
-// can be explained (see SetExplain).
+// scores are 0, and ties go to the lower doc number); it can stop once it has them
+// (see SetEarlyStop), the total being a lower bound then. Hits can be explained
+// (see SetExplain).
 //
 // Descending score is the only order it serves, and it doesn't count facets or
 // page after a hit: both need every match, which it may skip. Those searches are
@@ -75,6 +76,9 @@ type PerSegmentTopNCollector struct {
 	results  search.DocumentMatchCollection
 	pruned   bool
 
+	// stopAfter is how many matches are enough, 0 for all of them
+	stopAfter int
+
 	// explain: the hits returned come with their explanations
 	explain bool
 }
@@ -84,6 +88,10 @@ type PerSegmentTopNCollector struct {
 func NewPerSegmentTopNCollector(size int, skip int) *PerSegmentTopNCollector {
 	return &PerSegmentTopNCollector{size: size, skip: skip}
 }
+
+// SetEarlyStop makes the collection stop once it has seen n matches; n <= 0 disables.
+// It is for a search without scores, where any matches will do.
+func (hc *PerSegmentTopNCollector) SetEarlyStop(n int) { hc.stopAfter = max(n, 0) }
 
 // SetExplain makes the collection explain the hits it returns. Nothing is
 // explained while the matches are found: the explanations are asked of the
@@ -218,10 +226,11 @@ func (hc *PerSegmentTopNCollector) collect(ctx context.Context, searcher search.
 	state := &perSegmentState{k: hc.size + hc.skip}
 	state.totals = state.totalsBuf[:0]
 	var err error
-	if opt, ok := searcher.(search.OptimizedPerSegmentSearcher); ok && opt.CanCollectOptimized() {
+	// a search for no hits is a count, and is always drained
+	if opt, ok := searcher.(search.OptimizedPerSegmentSearcher); ok && state.k > 0 && opt.CanCollectOptimized() {
 		err = opt.CollectOptimized(ctx, state)
 	} else {
-		err = search.DrainPerSegmentSearcher(ctx, searcher, state, CheckDoneEvery)
+		err = search.DrainPerSegmentSearcher(ctx, searcher, state, hc.stopAfter, CheckDoneEvery)
 	}
 	if err != nil {
 		return err

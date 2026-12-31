@@ -18,7 +18,6 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"math/bits"
 	"reflect"
 
 	"github.com/blevesearch/bleve/v2/search"
@@ -41,18 +40,12 @@ func init() {
 // (all clauses terms, min 1) reads through a bufferedUnionCursor, a window of
 // docs at a time; anything else through a unionCursor, a match at a time. When its
 // clauses are all terms and min is 1 it is also a
-// search.OptimizedPerSegmentSearcher:
-//
-//   - with scores, CollectOptimized finds the top hits without visiting the docs that,
-//     by what is known of the best score of a term, or of a block of its
-//     postings, cannot make them: block-max MAXSCORE (maxScoreSegment), a window
-//     of docs at a time, or, for terms that have few postings between them, block-max
-//     WAND (wandSegment). A search for no hits, or whose scores can't be
-//     bounded, visits every match instead.
-//   - without scores, it is a union by windows of a bitset: the first matches
-//     are taken in doc order, and the matches are counted with a popcount, up to
-//     the window in which the last hit was found (a lower bound), or all of
-//     them for a search for no hits (a count).
+// search.OptimizedPerSegmentSearcher, if scores are wanted:
+// CollectOptimized finds the top hits without visiting the docs that, by what is
+// known of the best score of a term, or of a block of its postings, cannot make
+// them: block-max MAXSCORE (maxScoreSegment), a window of docs at a time, or, for
+// terms that have few postings between them, block-max WAND (wandSegment). A search
+// whose scores can't be bounded visits every match instead.
 type PerSegmentDisjunctionSearcher struct {
 	perSegBase
 	min int
@@ -177,9 +170,7 @@ func (s *PerSegmentDisjunctionSearcher) NextMatch() (search.PerSegmentMatch, boo
 
 // CanCollectOptimized implements search.OptimizedPerSegmentSearcher.
 func (s *PerSegmentDisjunctionSearcher) CanCollectOptimized() bool {
-	// what the algorithms work on, or a search that doesn't want scores, for
-	// which it's enough to stop at the first matches
-	return s.pruningApplies() || !s.scored
+	return s.scored && s.pruningApplies()
 }
 
 // pruningApplies reports whether the clauses are what the algorithms for
@@ -191,15 +182,6 @@ func (s *PerSegmentDisjunctionSearcher) pruningApplies() bool {
 // CollectOptimized implements search.OptimizedPerSegmentSearcher.
 func (s *PerSegmentDisjunctionSearcher) CollectOptimized(ctx context.Context,
 	sink search.PerSegmentSink) (err error) {
-	if !s.pruningApplies() {
-		// not a plain OR of terms, and so a search without scores
-		return s.collectUnscoredGeneric(ctx, sink, func(seg int) docCursor {
-			if c, ok := s.segCursor(seg, false); ok {
-				return c
-			}
-			return nil
-		})
-	}
 	var scratch *msScratch
 	// scratchBusy is whether the scratch is being worked in, and so may not be clean:
 	// it's given back only when it isn't -- not after an error, nor a panic
@@ -219,23 +201,14 @@ func (s *PerSegmentDisjunctionSearcher) CollectOptimized(ctx context.Context,
 
 		// the clauses that have postings in the segment, in the order of the
 		// query
-		curs := buildTermCursors(s.terms, seg, s.scored, false)
+		curs := buildTermCursors(s.terms, seg, true, false)
 		if len(curs) == 0 {
 			continue
 		}
 
-		if !s.scored && sink.Limit() > 0 && heapIsFull(sink) {
-			// the segment has matches that were not asked for: see unionUnscored
-			sink.MarkPruned()
-			return nil
-		}
-
 		switch {
-		case !s.scored:
-			err = s.unionUnscored(ctx, sink, seg, curs)
-		case sink.Limit() == 0 || !prunable(curs):
-			// the total and the max score have to be exact, or the scores
-			// can't be bounded: no pruning, then
+		case !prunable(curs):
+			// the scores can't be bounded: no pruning, then
 			err = s.drain(ctx, sink, seg, curs)
 		case s.useMaxScore(curs):
 			if scratch == nil {
@@ -268,7 +241,7 @@ func prunable(curs []*termCursor) bool {
 
 func (s *PerSegmentDisjunctionSearcher) drain(ctx context.Context, sink search.PerSegmentSink,
 	seg int, curs []*termCursor) error {
-	return drainCursor(ctx, sink, seg, newBufferedUnionCursor(curs, len(s.children), s.scored), s.scored)
+	return drainCursor(ctx, sink, seg, newBufferedUnionCursor(curs, len(s.children), true))
 }
 
 // sortCursorsByDoc orders the cursors by the doc they are on. They are nearly
@@ -486,93 +459,4 @@ func advanceOneWithLowBlockMax(live []*termCursor, pivotLen int) []*termCursor {
 	}
 	restoreOrdering(live, toSeek)
 	return live
-}
-
-// unionUnscored takes the first matches of a plain OR of terms in one segment in
-// doc order, without scoring, and counts the matches it passes: all of them if
-// no hits are wanted, and otherwise those up to the window that the last hit
-// is in. The matches of a window
-// of docs are gathered in a bitset; the bits are counted with a popcount, and
-// read off in order while hits are still wanted.
-func (s *PerSegmentDisjunctionSearcher) unionUnscored(ctx context.Context, sink search.PerSegmentSink,
-	seg int, curs []*termCursor) error {
-	h := sink.Heap(seg)
-	k := sink.Limit()
-	offset := curs[0].Offset()
-
-	var words [unionWindowWords]uint64
-	var total uint64 // the matches so far
-
-	start := lowestDoc(curs)
-	for start != noMoreDocs {
-		select {
-		case <-ctx.Done():
-			search.RecordSearchCost(ctx, search.AbortM, 0)
-			return ctx.Err()
-		default:
-		}
-
-		// All that was asked for is in hand and there are matches left that
-		// haven't been counted: counting them takes a walk over every posting
-		// of the terms, which is exactly what a search for the first few
-		// matches is meant to spare. The total is a lower bound, then. (A
-		// search for no hits at all is a count, and counts.)
-		if k > 0 && h.Len() >= k {
-			sink.MarkPruned()
-			break
-		}
-
-		end := start + unionWindowDocs
-		if end < start {
-			end = noMoreDocs
-		}
-		clear(words[:])
-		for _, c := range curs {
-			c.fillBits(start, end, words[:])
-		}
-
-		for w, word := range words {
-			if word == 0 {
-				continue
-			}
-			if h.Len() >= k {
-				// all that's wanted is in the heap: count what remains
-				total += uint64(bits.OnesCount64(word))
-				continue
-			}
-			for ; word != 0 && h.Len() < k; word &= word - 1 {
-				doc := start + uint32(w*64+bits.TrailingZeros64(word))
-				h.Offer(search.PerSegmentHit{Doc: offset + uint64(doc), Ord: uint32(total), Seg: uint32(seg)})
-				total++
-			}
-			// what's left of the word, if k was reached in it
-			if word != 0 {
-				total += uint64(bits.OnesCount64(word))
-			}
-		}
-		start = lowestDoc(curs)
-	}
-	sink.AddTotal(seg, total)
-	for _, c := range curs {
-		if err := c.Err(); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// heapIsFull reports whether the sink has all the hits it can use
-func heapIsFull(sink search.PerSegmentSink) bool {
-	_, full := sink.Threshold()
-	return full
-}
-
-func lowestDoc(curs []*termCursor) uint32 {
-	lowest := noMoreDocs
-	for _, c := range curs {
-		if c.doc < lowest {
-			lowest = c.doc
-		}
-	}
-	return lowest
 }
