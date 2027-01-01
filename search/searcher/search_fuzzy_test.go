@@ -154,3 +154,20 @@ func TestFuzzySearchLimitErrors(t *testing.T) {
 		t.Fatal("`invalid fuzziness, negative` error expected")
 	}
 }
+
+func TestGetAutoFuzzinessCountsRunes(t *testing.T) {
+	tests := map[string]int{
+		"a":      0,
+		"標":      0,
+		"標準":     0,
+		"標準化":    1,
+		"abc":    1,
+		"標準化検索":  1,
+		"標準化検索語": 2,
+	}
+	for term, want := range tests {
+		if got := GetAutoFuzziness(term); got != want {
+			t.Errorf("GetAutoFuzziness(%q) = %d, want %d", term, got, want)
+		}
+	}
+}

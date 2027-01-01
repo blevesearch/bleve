@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/blevesearch/bleve/v2/search"
 	index "github.com/blevesearch/bleve_index_api"
@@ -113,7 +114,7 @@ func NewFuzzySearcher(ctx context.Context, indexReader index.IndexReader, term s
 }
 
 func GetAutoFuzziness(term string) int {
-	termLength := len(term)
+	termLength := utf8.RuneCountInString(term)
 	if termLength > AutoFuzzinessHighThreshold {
 		return MaxFuzziness
 	} else if termLength > AutoFuzzinessLowThreshold {
